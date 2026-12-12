@@ -1,0 +1,9 @@
+name: train_01_route_failure
+split: train
+seed: 85332
+description: Generated train scenario (route_failure) from generator seed 2026.
+events:
+- type: route_failure
+  route: 401-K
+  start_time: 09:00
+  end_time: '11:00'

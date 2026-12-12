@@ -1,0 +1,13 @@
+name: train_03_zone_surge
+split: train
+seed: 85986
+description: Generated train scenario (zone_surge) from generator seed 2026.
+events:
+- type: zone_surge
+  name: jayanagara_surge
+  lat: 12.9167
+  lon: 77.5986
+  radius_km: 2.12
+  multiplier: 3.73
+  start_time: 08:00
+  end_time: '12:00'

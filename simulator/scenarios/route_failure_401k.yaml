@@ -1,0 +1,12 @@
+name: route_failure_401k
+split: train
+seed: 42
+description: >
+  High-impact corridor disruption on 401-K (Kengeri Bus Stand <-> Yelahanka Old Town),
+  the busiest pilot route with the fewest alternative routes per stop (avg_alts=1.22,
+  76/92 sole-route stops). Cancels all trips starting 08:00-11:00 across morning peak.
+events:
+  - type: route_failure
+    route: "401-K"
+    start_time: "08:00"
+    end_time: "11:00"

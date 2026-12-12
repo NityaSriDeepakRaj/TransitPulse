@@ -1,0 +1,1993 @@
+openapi: 3.1.0
+info:
+  title: TransitPulse Backend API
+  version: 1.0.0
+  description: |
+    REST API contract for TransitPulse (AI bus crowd-management system for BMTC Bengaluru).
+    Serves the User, Driver, and Admin applications plus the Simulator ingestion pipeline.
+    All wait durations are in seconds; Crowd Pressure Index (CPI) is in [0, 100];
+    wait_gini is in [0, 1); fleet_utilization and crowd_reduction_pct are percentages.
+    Tunable constants are defined in contracts/constants.yaml.
+
+    Privacy invariant: Passenger (`user`) identities are strictly anonymous (`passenger_id` +
+    `priority_class` only). Live coordinates (`lat`, `lon`) are accepted ONLY as transient
+    request parameters for in-memory snapping to the nearest `stop_id` and are NEVER logged
+    or persisted in any database table.
+
+servers:
+  - url: http://localhost:8000/api/v1
+    description: Local development backend
+
+tags:
+  - name: Auth
+  - name: Network
+  - name: User
+  - name: Driver
+  - name: Admin
+  - name: Simulator
+
+security:
+  - bearerAuth: []
+
+paths:
+  /health:
+    get:
+      tags: [Network]
+      summary: Service health check
+      security: []
+      responses:
+        "200":
+          description: Service is healthy
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [status, db_connected, ts]
+                properties:
+                  status:
+                    type: string
+                    enum: [ok, degraded]
+                  db_connected:
+                    type: boolean
+                  ts:
+                    type: string
+                    format: date-time
+
+  /auth/login:
+    post:
+      tags: [Auth]
+      summary: Issue role-scoped JWT (user/passenger, driver, admin, or simulator)
+      description: |
+        - For role `user` (alias `passenger`): creates or reuses an anonymous `passengers` row (`passenger_id` + `priority_class` only, zero PII; never stored in `accounts`).
+        - For roles `driver`, `admin`, and `simulator`: validates `username` + `password` against `accounts` and returns the active `driver_assignments` record when role is `driver`.
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/LoginRequest"
+      responses:
+        "200":
+          description: Authenticated session token
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/LoginResponse"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+
+  /auth/me:
+    get:
+      tags: [Auth]
+      summary: Get current authenticated actor context
+      x-roles: [user, driver, admin, simulator]
+      responses:
+        "200":
+          description: Current principal identity and role
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/AuthMeResponse"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+
+  # ---------------------------------------------------------------------------
+  # SHARED TRANSIT NETWORK ENDPOINTS (user, driver, admin)
+  # ---------------------------------------------------------------------------
+
+  /routes:
+    get:
+      tags: [Network]
+      summary: List BMTC pilot routes
+      x-roles: [user, driver, admin]
+      parameters:
+        - name: search
+          in: query
+          schema:
+            type: string
+          description: Filter by route_short_name or route_long_name
+      responses:
+        "200":
+          description: List of routes
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [items]
+                properties:
+                  items:
+                    type: array
+                    items:
+                      $ref: "#/components/schemas/Route"
+
+  /routes/{route_id}:
+    get:
+      tags: [Network]
+      summary: Get route metadata, directional patterns, ordered stops, and inter-stop edges
+      x-roles: [user, driver, admin]
+      parameters:
+        - $ref: "#/components/parameters/RouteId"
+        - name: pattern_id
+          in: query
+          schema:
+            type: string
+          description: Optional pattern_id filter for `stops`
+      responses:
+        "200":
+          description: Detailed route definition
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/RouteDetail"
+        "404":
+          $ref: "#/components/responses/NotFound"
+
+  /stops:
+    get:
+      tags: [Network]
+      summary: List or search stops with demand weights and latest crowd snapshot
+      description: |
+        When `lat` and `lon` are supplied, the backend snaps the coordinates in memory to the
+        nearest stops within `radius_m`. Raw passenger coordinates are transient request parameters
+        only and are NEVER logged or persisted.
+      x-roles: [user, driver, admin]
+      parameters:
+        - name: search
+          in: query
+          schema:
+            type: string
+        - name: ward_key
+          in: query
+          schema:
+            type: string
+        - name: route_id
+          in: query
+          schema:
+            type: string
+        - name: lat
+          in: query
+          schema:
+            type: number
+            format: double
+          description: Transient passenger latitude used only to snap to nearest stop; never stored.
+        - name: lon
+          in: query
+          schema:
+            type: number
+            format: double
+          description: Transient passenger longitude used only to snap to nearest stop; never stored.
+        - name: radius_m
+          in: query
+          schema:
+            type: number
+            format: double
+            default: 1000
+      responses:
+        "200":
+          description: Matching stops
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [items]
+                properties:
+                  items:
+                    type: array
+                    items:
+                      $ref: "#/components/schemas/StopWithCrowd"
+
+  /stops/{stop_id}/crowd:
+    get:
+      tags: [Network]
+      summary: Get latest crowd snapshot and recent time-series history for a stop
+      x-roles: [user, driver, admin]
+      parameters:
+        - $ref: "#/components/parameters/StopId"
+        - name: window_minutes
+          in: query
+          schema:
+            type: integer
+            minimum: 5
+            maximum: 1440
+            default: 60
+      responses:
+        "200":
+          description: Current and historical crowd snapshots
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [stop_id, current, history]
+                properties:
+                  stop_id:
+                    type: string
+                  current:
+                    $ref: "#/components/schemas/CrowdSnapshot"
+                  history:
+                    type: array
+                    items:
+                      $ref: "#/components/schemas/CrowdSnapshot"
+        "404":
+          $ref: "#/components/responses/NotFound"
+
+  /buses:
+    get:
+      tags: [Network]
+      summary: List buses and their latest positions
+      x-roles: [user, driver, admin]
+      parameters:
+        - name: route_id
+          in: query
+          schema:
+            type: string
+        - name: status
+          in: query
+          schema:
+            $ref: "#/components/schemas/BusStatus"
+      responses:
+        "200":
+          description: Active and registered buses
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [items]
+                properties:
+                  items:
+                    type: array
+                    items:
+                      $ref: "#/components/schemas/BusLiveState"
+
+  /buses/{bus_id}:
+    get:
+      tags: [Network]
+      summary: Get live state for a single bus
+      x-roles: [user, driver, admin]
+      parameters:
+        - $ref: "#/components/parameters/BusId"
+      responses:
+        "200":
+          description: Live bus state
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/BusLiveState"
+        "404":
+          $ref: "#/components/responses/NotFound"
+
+  # ---------------------------------------------------------------------------
+  # USER APP ENDPOINTS (role: user)
+  # ---------------------------------------------------------------------------
+
+  /queue-requests:
+    post:
+      tags: [User]
+      summary: Submit an anonymous priority queue request at a stop
+      description: |
+        Accepts either an explicit `stop_id` or transient `lat`/`lon` query parameters which are
+        immediately snapped in memory to the nearest `stop_id`. Only `stop_id` is stored in
+        `queue_requests`; raw `lat`/`lon` are never logged or persisted.
+      x-roles: [user, admin]
+      parameters:
+        - name: lat
+          in: query
+          schema:
+            type: number
+            format: double
+          description: Optional transient passenger latitude for nearest-stop snapping; never persisted.
+        - name: lon
+          in: query
+          schema:
+            type: number
+            format: double
+          description: Optional transient passenger longitude for nearest-stop snapping; never persisted.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/CreateQueueRequest"
+      responses:
+        "201":
+          description: Queue request created
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/QueueRequestView"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+
+  /queue-requests/{request_id}:
+    get:
+      tags: [User]
+      summary: Get queue request status, aged priority_score, and current queue rank
+      x-roles: [user, admin]
+      parameters:
+        - $ref: "#/components/parameters/RequestId"
+      responses:
+        "200":
+          description: Queue request status
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/QueueRequestView"
+        "404":
+          $ref: "#/components/responses/NotFound"
+    delete:
+      tags: [User]
+      summary: Cancel a waiting queue request
+      x-roles: [user, admin]
+      parameters:
+        - $ref: "#/components/parameters/RequestId"
+      responses:
+        "200":
+          description: Queue request cancelled
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/QueueRequestView"
+        "404":
+          $ref: "#/components/responses/NotFound"
+
+  /eta:
+    get:
+      tags: [User]
+      summary: Get incoming bus ETAs and predicted seat availability at a stop
+      x-roles: [user, admin]
+      parameters:
+        - name: stop_id
+          in: query
+          required: true
+          schema:
+            type: string
+        - name: route_id
+          in: query
+          schema:
+            type: string
+      responses:
+        "200":
+          description: Upcoming bus arrivals with occupancy forecast
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [stop_id, arrivals]
+                properties:
+                  stop_id:
+                    type: string
+                  arrivals:
+                    type: array
+                    items:
+                      $ref: "#/components/schemas/BusArrivalEta"
+
+  # ---------------------------------------------------------------------------
+  # DRIVER APP ENDPOINTS (role: driver)
+  # ---------------------------------------------------------------------------
+
+  /driver/assignment:
+    get:
+      tags: [Driver]
+      summary: Get the driver's currently active route/bus/trip assignment
+      x-roles: [driver, admin]
+      parameters:
+        - name: driver_id
+          in: query
+          schema:
+            type: string
+          description: Optional for admin lookup; drivers receive their own active assignment (`valid_to IS NULL`).
+      responses:
+        "200":
+          description: Active driver assignment
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/DriverAssignment"
+        "404":
+          $ref: "#/components/responses/NotFound"
+
+  /driver/trips/current:
+    get:
+      tags: [Driver]
+      summary: Get assigned bus state, onboard load, and upcoming stops with priority queues
+      x-roles: [driver, admin]
+      parameters:
+        - name: bus_id
+          in: query
+          schema:
+            type: string
+          description: Required only when called by admin; drivers default to their assigned bus
+      responses:
+        "200":
+          description: Current driver trip context
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/DriverTripContext"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+
+  /driver/boarding:
+    post:
+      tags: [Driver]
+      summary: Record stop boarding/alighting and mark served queue requests
+      x-roles: [driver, admin]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/DriverBoardingRequest"
+      responses:
+        "200":
+          description: Boarding recorded and sensor count logged
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [sensor_event_id, served_request_ids, onboard_count]
+                properties:
+                  sensor_event_id:
+                    type: string
+                    format: uuid
+                  served_request_ids:
+                    type: array
+                    items:
+                      type: string
+                      format: uuid
+                  onboard_count:
+                    type: integer
+                    minimum: 0
+
+  /driver/dispatches/{recommendation_id}/ack:
+    post:
+      tags: [Driver]
+      summary: Acknowledge receipt of an approved bus reassignment dispatch
+      description: Marks the recommendation `executed` and confirms the driver's new active `driver_assignments` row.
+      x-roles: [driver, admin]
+      parameters:
+        - $ref: "#/components/parameters/RecommendationId"
+      responses:
+        "200":
+          description: Dispatch marked as executed
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/DispatchRecommendation"
+        "404":
+          $ref: "#/components/responses/NotFound"
+
+  # ---------------------------------------------------------------------------
+  # ADMIN APP ENDPOINTS (role: admin)
+  # ---------------------------------------------------------------------------
+
+  /admin/overview:
+    get:
+      tags: [Admin]
+      summary: Network-wide KPIs (CPI, wait metrics, Gini, crowd reduction, fleet utilization)
+      x-roles: [admin]
+      parameters:
+        - name: window_minutes
+          in: query
+          schema:
+            type: integer
+            default: 60
+      responses:
+        "200":
+          description: Aggregated system metrics
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/AdminOverviewMetrics"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+
+  /admin/wards:
+    get:
+      tags: [Admin]
+      summary: List BBMP ward demand weights and current aggregated crowding
+      x-roles: [admin]
+      responses:
+        "200":
+          description: Ward list with crowd summaries
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [items]
+                properties:
+                  items:
+                    type: array
+                    items:
+                      $ref: "#/components/schemas/WardSummary"
+
+  /admin/depots:
+    get:
+      tags: [Admin]
+      summary: List BMTC depots and assigned fleet summary
+      x-roles: [admin]
+      responses:
+        "200":
+          description: Depot list
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [items]
+                properties:
+                  items:
+                    type: array
+                    items:
+                      $ref: "#/components/schemas/DepotSummary"
+
+  /admin/dispatches:
+    get:
+      tags: [Admin]
+      summary: List AI dispatch recommendations
+      x-roles: [admin]
+      parameters:
+        - name: status
+          in: query
+          schema:
+            $ref: "#/components/schemas/DispatchStatus"
+      responses:
+        "200":
+          description: Dispatch recommendations
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [items]
+                properties:
+                  items:
+                    type: array
+                    items:
+                      $ref: "#/components/schemas/DispatchRecommendation"
+
+  /admin/dispatches/{recommendation_id}/decision:
+    post:
+      tags: [Admin]
+      summary: Approve, reject, or override an AI dispatch recommendation
+      description: |
+        When `action` is `approve` or `override`, closes the affected driver's previous
+        `driver_assignments` record (`valid_to = NOW()`), opens a new active assignment on the
+        target route, updates `buses`, and emits `dispatch.decided` + `driver.assignment.updated`.
+      x-roles: [admin]
+      parameters:
+        - $ref: "#/components/parameters/RecommendationId"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/AdminDecisionRequest"
+      responses:
+        "200":
+          description: Decision recorded
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/AdminDecision"
+        "404":
+          $ref: "#/components/responses/NotFound"
+
+  /admin/dispatches/manual:
+    post:
+      tags: [Admin]
+      summary: Issue a manual bus dispatch or route reassignment
+      description: |
+        Records an `admin_decisions` row (`manual_dispatch`), rotates `driver_assignments`
+        (`valid_to = NOW()` on old row, new active row inserted), and emits `driver.assignment.updated`.
+      x-roles: [admin]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/ManualDispatchRequest"
+      responses:
+        "201":
+          description: Manual dispatch created and recorded in admin_decisions
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/AdminDecision"
+
+  /admin/driver-assignments:
+    get:
+      tags: [Admin]
+      summary: List active (and optionally historical) driver-to-bus/route assignments
+      x-roles: [admin]
+      parameters:
+        - name: active_only
+          in: query
+          schema:
+            type: boolean
+            default: true
+        - name: driver_id
+          in: query
+          schema:
+            type: string
+      responses:
+        "200":
+          description: Driver assignment records
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [items]
+                properties:
+                  items:
+                    type: array
+                    items:
+                      $ref: "#/components/schemas/DriverAssignment"
+    post:
+      tags: [Admin]
+      summary: Create or rotate a driver assignment (closes prior active assignment)
+      x-roles: [admin]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/CreateDriverAssignmentRequest"
+      responses:
+        "201":
+          description: Assignment created and `driver.assignment.updated` emitted
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/DriverAssignment"
+
+  /admin/anomalies:
+    get:
+      tags: [Admin]
+      summary: List detector-generated anomalies
+      description: |
+        Reads ONLY from the `anomalies` table (detector output). Simulator ground-truth
+        labels live in `anomaly_ground_truth`, which the backend and detector MUST NEVER read
+        (reserved exclusively for offline evaluation scripts).
+      x-roles: [admin]
+      parameters:
+        - name: type
+          in: query
+          schema:
+            $ref: "#/components/schemas/AnomalyType"
+        - name: severity
+          in: query
+          schema:
+            $ref: "#/components/schemas/AnomalySeverity"
+        - name: resolved
+          in: query
+          schema:
+            type: boolean
+      responses:
+        "200":
+          description: Anomaly records
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [items]
+                properties:
+                  items:
+                    type: array
+                    items:
+                      $ref: "#/components/schemas/Anomaly"
+
+  /admin/anomalies/{anomaly_id}/resolve:
+    post:
+      tags: [Admin]
+      summary: Mark an anomaly as resolved
+      x-roles: [admin]
+      parameters:
+        - $ref: "#/components/parameters/AnomalyId"
+      responses:
+        "200":
+          description: Anomaly resolved
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Anomaly"
+        "404":
+          $ref: "#/components/responses/NotFound"
+
+  /admin/demo/status:
+    get:
+      tags: [Admin]
+      summary: Get simulator service control status
+      x-roles: [admin]
+      responses:
+        "200":
+          description: Current simulator status
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/DemoStatusResponse"
+
+  /admin/demo/start:
+    post:
+      tags: [Admin]
+      summary: Start simulator scenario in real-time mode
+      x-roles: [admin]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/DemoStartRequest"
+      responses:
+        "200":
+          description: Simulator started
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/DemoStatusResponse"
+
+  /admin/demo/trigger-fair:
+    post:
+      tags: [Admin]
+      summary: Trigger the Basavanagudi fair surge event immediately in the running simulator
+      x-roles: [admin]
+      responses:
+        "200":
+          description: Fair event triggered
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/DemoStatusResponse"
+
+  /admin/demo/speed:
+    post:
+      tags: [Admin]
+      summary: Update simulator playback speed factor
+      x-roles: [admin]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/DemoSpeedRequest"
+      responses:
+        "200":
+          description: Speed updated
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/DemoStatusResponse"
+
+  /admin/demo/reset:
+    post:
+      tags: [Admin]
+      summary: Stop simulator and clear runtime telemetry, queues, recommendations, and anomalies
+      x-roles: [admin]
+      responses:
+        "200":
+          description: Demo state reset
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/DemoStatusResponse"
+
+  # ---------------------------------------------------------------------------
+  # SIMULATOR INGESTION ENDPOINTS (role: simulator or admin)
+  # ---------------------------------------------------------------------------
+
+  /ingest/buses:
+    post:
+      tags: [Simulator]
+      summary: Register or update active fleet buses from the simulator
+      x-roles: [simulator, admin]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [items]
+              properties:
+                items:
+                  type: array
+                  minItems: 1
+                  items:
+                    $ref: "#/components/schemas/BusRegisterInput"
+      responses:
+        "202":
+          description: Accepted
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/IngestAck"
+
+  /ingest/positions:
+    post:
+      tags: [Simulator]
+      summary: Ingest simulated bus GPS and onboard_count telemetry batch
+      x-roles: [simulator, admin]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [items]
+              properties:
+                items:
+                  type: array
+                  minItems: 1
+                  items:
+                    $ref: "#/components/schemas/BusPositionInput"
+      responses:
+        "202":
+          description: Accepted
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/IngestAck"
+
+  /ingest/sensor-counts:
+    post:
+      tags: [Simulator]
+      summary: Ingest door sensor boarded/alighted events
+      x-roles: [simulator, admin]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [items]
+              properties:
+                items:
+                  type: array
+                  minItems: 1
+                  items:
+                    $ref: "#/components/schemas/SensorCountInput"
+      responses:
+        "202":
+          description: Accepted
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/IngestAck"
+
+  /ingest/tickets:
+    post:
+      tags: [Simulator]
+      summary: Ingest ticket and pass_tap events
+      x-roles: [simulator, admin]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [items]
+              properties:
+                items:
+                  type: array
+                  minItems: 1
+                  items:
+                    $ref: "#/components/schemas/TicketInput"
+      responses:
+        "202":
+          description: Accepted
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/IngestAck"
+
+  /ingest/queue-requests:
+    post:
+      tags: [Simulator]
+      summary: Ingest synthetic passenger queue requests
+      x-roles: [simulator, admin]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [items]
+              properties:
+                items:
+                  type: array
+                  minItems: 1
+                  items:
+                    $ref: "#/components/schemas/CreateQueueRequest"
+      responses:
+        "202":
+          description: Accepted
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/IngestAck"
+
+  /ingest/anomalies:
+    post:
+      tags: [Simulator]
+      summary: Record simulator-injected ground-truth labels in anomaly_ground_truth
+      description: |
+        Writes simulator-injected ground-truth labels to `anomaly_ground_truth` (write-only
+        from backend/ingest perspective). Backend APIs and anomaly detectors MUST NEVER read
+        `anomaly_ground_truth` — only offline evaluation code may read it.
+      x-roles: [simulator, admin]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [items]
+              properties:
+                items:
+                  type: array
+                  minItems: 1
+                  items:
+                    $ref: "#/components/schemas/AnomalyGroundTruthInput"
+      responses:
+        "202":
+          description: Accepted
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/IngestAck"
+
+components:
+  securitySchemes:
+    bearerAuth:
+      type: http
+      scheme: bearer
+      bearerFormat: JWT
+
+  parameters:
+    RouteId:
+      name: route_id
+      in: path
+      required: true
+      schema:
+        type: string
+    StopId:
+      name: stop_id
+      in: path
+      required: true
+      schema:
+        type: string
+    BusId:
+      name: bus_id
+      in: path
+      required: true
+      schema:
+        type: string
+    RequestId:
+      name: request_id
+      in: path
+      required: true
+      schema:
+        type: string
+        format: uuid
+    RecommendationId:
+      name: recommendation_id
+      in: path
+      required: true
+      schema:
+        type: string
+        format: uuid
+    AnomalyId:
+      name: anomaly_id
+      in: path
+      required: true
+      schema:
+        type: string
+        format: uuid
+
+  responses:
+    BadRequest:
+      description: Validation error
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/Error"
+    Unauthorized:
+      description: Missing or invalid authentication token
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/Error"
+    Forbidden:
+      description: Insufficient role permissions
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/Error"
+    NotFound:
+      description: Resource not found
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/Error"
+
+  schemas:
+    Error:
+      type: object
+      required: [code, message]
+      properties:
+        code:
+          type: string
+        message:
+          type: string
+
+    Role:
+      type: string
+      enum: [user, driver, admin, simulator]
+
+    PriorityClass:
+      type: string
+      enum: [general, senior, disabled, student]
+
+    QueueStatus:
+      type: string
+      enum: [waiting, boarding, bypassed, abandoned, served, cancelled, expired]
+
+    TicketSource:
+      type: string
+      enum: [ticket, pass_tap]
+
+    BusStatus:
+      type: string
+      enum: [active, idle, reassigned, maintenance, offline]
+
+    DispatchStatus:
+      type: string
+      enum: [pending, approved, rejected, executed, expired]
+
+    AdminAction:
+      type: string
+      enum: [approve, reject, override, manual_dispatch]
+
+    AnomalyType:
+      type: string
+      enum:
+        - bus_bunching
+        - ghost_bus
+        - sudden_surge
+        - sensor_ticket_mismatch
+        - missing_tickets
+        - slow_ticketing
+        - over_travel
+        - sensor_fault
+        - off_route
+        - extended_dwell
+        - other
+
+    AnomalySeverity:
+      type: string
+      enum: [low, medium, high, critical]
+
+    LoginRequest:
+      type: object
+      required: [role]
+      properties:
+        role:
+          $ref: "#/components/schemas/Role"
+        priority_class:
+          $ref: "#/components/schemas/PriorityClass"
+          description: Used when role is `user` to register an anonymous passenger
+        username:
+          type: string
+          description: Account username in `accounts` (required for `driver`, `admin`, `simulator`)
+        password:
+          type: string
+          format: password
+          description: Demo credential checked against `accounts.password_hash`
+
+    LoginResponse:
+      type: object
+      required: [access_token, token_type, role, subject_id]
+      properties:
+        access_token:
+          type: string
+        token_type:
+          type: string
+          enum: [Bearer]
+        role:
+          $ref: "#/components/schemas/Role"
+        subject_id:
+          type: string
+          description: Anonymous `passenger_id` (`user`) or `accounts.id` (`driver`, `admin`, `simulator`)
+        display_name:
+          type: [string, "null"]
+        bus_id:
+          type: [string, "null"]
+          description: Assigned bus_id when role is `driver`
+        assignment:
+          oneOf:
+            - $ref: "#/components/schemas/DriverAssignment"
+            - type: "null"
+
+    AuthMeResponse:
+      type: object
+      required: [role, subject_id]
+      properties:
+        role:
+          $ref: "#/components/schemas/Role"
+        subject_id:
+          type: string
+        display_name:
+          type: [string, "null"]
+        priority_class:
+          $ref: "#/components/schemas/PriorityClass"
+        bus_id:
+          type: [string, "null"]
+        assignment:
+          oneOf:
+            - $ref: "#/components/schemas/DriverAssignment"
+            - type: "null"
+
+    DriverAssignment:
+      type: object
+      required: [assignment_id, driver_id, bus_id, route_id, valid_from]
+      properties:
+        assignment_id:
+          type: string
+          format: uuid
+        driver_id:
+          type: string
+        bus_id:
+          type: string
+        route_id:
+          type: string
+        trip_id:
+          type: [string, "null"]
+        valid_from:
+          type: string
+          format: date-time
+        valid_to:
+          type: [string, "null"]
+          format: date-time
+
+    CreateDriverAssignmentRequest:
+      type: object
+      required: [driver_id, bus_id, route_id]
+      properties:
+        driver_id:
+          type: string
+        bus_id:
+          type: string
+        route_id:
+          type: string
+        trip_id:
+          type: [string, "null"]
+
+    Route:
+      type: object
+      required: [route_id, agency_id, route_short_name, route_long_name, route_type]
+      properties:
+        route_id:
+          type: string
+        agency_id:
+          type: string
+        route_short_name:
+          type: string
+        route_long_name:
+          type: string
+        route_desc:
+          type: [string, "null"]
+        route_type:
+          type: integer
+
+    RoutePattern:
+      type: object
+      required: [pattern_id, route_id, n_trips]
+      properties:
+        pattern_id:
+          type: string
+        route_id:
+          type: string
+        direction_id:
+          type: [integer, "null"]
+        n_trips:
+          type: integer
+          minimum: 1
+
+    RouteStop:
+      type: object
+      required: [route_id, pattern_id, stop_id, stop_sequence, stop_name, stop_lat, stop_lon]
+      properties:
+        route_id:
+          type: string
+        pattern_id:
+          type: string
+        stop_id:
+          type: string
+        stop_sequence:
+          type: integer
+        stop_name:
+          type: string
+        stop_lat:
+          type: number
+          format: double
+        stop_lon:
+          type: number
+          format: double
+
+    Edge:
+      type: object
+      required: [route_id, from_stop, to_stop, dist_m]
+      properties:
+        route_id:
+          type: string
+        from_stop:
+          type: string
+        to_stop:
+          type: string
+        dist_m:
+          type: number
+          format: double
+
+    RouteDetail:
+      allOf:
+        - $ref: "#/components/schemas/Route"
+        - type: object
+          required: [patterns, stops, edges]
+          properties:
+            patterns:
+              type: array
+              items:
+                $ref: "#/components/schemas/RoutePattern"
+            stops:
+              type: array
+              items:
+                $ref: "#/components/schemas/RouteStop"
+            edges:
+              type: array
+              items:
+                $ref: "#/components/schemas/Edge"
+
+    CrowdSnapshot:
+      type: object
+      required: [stop_id, ts, waiting, unserved, cpi, wait_p95]
+      properties:
+        stop_id:
+          type: string
+        ts:
+          type: string
+          format: date-time
+        waiting:
+          type: integer
+          minimum: 0
+        unserved:
+          type: integer
+          minimum: 0
+        growth_rate:
+          type: number
+          format: double
+          default: 0.0
+        cpi:
+          type: number
+          format: double
+          minimum: 0
+          maximum: 100
+        wait_p95:
+          type: number
+          format: double
+          minimum: 0
+        avg_wait:
+          type: [number, "null"]
+          format: double
+          minimum: 0
+        max_wait:
+          type: [number, "null"]
+          format: double
+          minimum: 0
+        wait_gini:
+          type: [number, "null"]
+          format: double
+          minimum: 0
+          maximum: 1
+
+    StopWithCrowd:
+      type: object
+      required: [stop_id, stop_name, stop_lat, stop_lon, outside_wards]
+      properties:
+        stop_id:
+          type: string
+        stop_code:
+          type: [string, "null"]
+        stop_name:
+          type: string
+        stop_lat:
+          type: number
+          format: double
+        stop_lon:
+          type: number
+          format: double
+        ward:
+          type: [string, "null"]
+        ward_key:
+          type: [string, "null"]
+        outside_wards:
+          type: boolean
+        n_routes:
+          type: [number, "null"]
+        w_ward:
+          type: [number, "null"]
+        w_ward_routes:
+          type: [number, "null"]
+        latest_crowd:
+          oneOf:
+            - $ref: "#/components/schemas/CrowdSnapshot"
+            - type: "null"
+
+    BusLiveState:
+      type: object
+      required: [bus_id, capacity, status, onboard_count]
+      properties:
+        bus_id:
+          type: string
+        depot_id:
+          type: [string, "null"]
+        current_route_id:
+          type: [string, "null"]
+        current_trip_id:
+          type: [string, "null"]
+        capacity:
+          type: integer
+          default: 50
+        status:
+          $ref: "#/components/schemas/BusStatus"
+        lat:
+          type: [number, "null"]
+          format: double
+        lon:
+          type: [number, "null"]
+          format: double
+        speed_kmh:
+          type: [number, "null"]
+          format: double
+        heading_deg:
+          type: [number, "null"]
+          format: double
+        next_stop_id:
+          type: [string, "null"]
+        onboard_count:
+          type: integer
+          minimum: 0
+        load_factor_pct:
+          type: number
+          format: double
+        ts:
+          type: [string, "null"]
+          format: date-time
+
+    CreateQueueRequest:
+      type: object
+      required: [priority_class]
+      description: |
+        Supply `stop_id` directly, or omit `stop_id` and pass transient `lat`/`lon` query parameters
+        on `POST /queue-requests` to snap to the nearest stop in memory. Raw coordinates are never stored.
+        Simulator ingest may also supply `request_id`, `status`, `bypass_count`, `created_at`, `served_at`, `served_by_bus_id`.
+      properties:
+        request_id:
+          type: [string, "null"]
+          format: uuid
+        passenger_id:
+          type: [string, "null"]
+          format: uuid
+        stop_id:
+          type: [string, "null"]
+        route_id:
+          type: [string, "null"]
+        destination_stop_id:
+          type: [string, "null"]
+        priority_class:
+          $ref: "#/components/schemas/PriorityClass"
+        status:
+          $ref: "#/components/schemas/QueueStatus"
+        bypass_count:
+          type: [integer, "null"]
+          minimum: 0
+        created_at:
+          type: [string, "null"]
+          format: date-time
+        served_at:
+          type: [string, "null"]
+          format: date-time
+        served_by_bus_id:
+          type: [string, "null"]
+
+    QueueRequestView:
+      type: object
+      required: [request_id, stop_id, priority_class, status, bypass_count, created_at, priority_score]
+      properties:
+        request_id:
+          type: string
+          format: uuid
+        passenger_id:
+          type: [string, "null"]
+          format: uuid
+        stop_id:
+          type: string
+        route_id:
+          type: [string, "null"]
+        destination_stop_id:
+          type: [string, "null"]
+        priority_class:
+          $ref: "#/components/schemas/PriorityClass"
+        status:
+          $ref: "#/components/schemas/QueueStatus"
+        bypass_count:
+          type: integer
+          minimum: 0
+        priority_score:
+          type: number
+          format: double
+        queue_rank:
+          type: [integer, "null"]
+          minimum: 1
+        wait_sec:
+          type: number
+          format: double
+          minimum: 0
+        next_bus_eta_sec:
+          type: [integer, "null"]
+          minimum: 0
+        created_at:
+          type: string
+          format: date-time
+        served_at:
+          type: [string, "null"]
+          format: date-time
+        served_by_bus_id:
+          type: [string, "null"]
+
+    BusArrivalEta:
+      type: object
+      required: [bus_id, route_id, eta_sec, onboard_count, capacity, predicted_load_pct]
+      properties:
+        bus_id:
+          type: string
+        route_id:
+          type: string
+        route_short_name:
+          type: string
+        eta_sec:
+          type: integer
+          minimum: 0
+        onboard_count:
+          type: integer
+          minimum: 0
+        capacity:
+          type: integer
+        predicted_load_pct:
+          type: number
+          format: double
+        crowd_band:
+          type: string
+          enum: [low, moderate, high, critical]
+
+    DriverStopQueueSummary:
+      type: object
+      required: [stop_id, stop_name, stop_sequence, waiting, cpi, priority_breakdown]
+      properties:
+        stop_id:
+          type: string
+        stop_name:
+          type: string
+        stop_sequence:
+          type: integer
+        waiting:
+          type: integer
+        cpi:
+          type: number
+          format: double
+        priority_breakdown:
+          type: object
+          required: [general, senior, disabled, student]
+          properties:
+            general:
+              type: integer
+            senior:
+              type: integer
+            disabled:
+              type: integer
+            student:
+              type: integer
+
+    DriverTripContext:
+      type: object
+      required: [bus, assignment, upcoming_stops, active_dispatches]
+      properties:
+        bus:
+          $ref: "#/components/schemas/BusLiveState"
+        assignment:
+          oneOf:
+            - $ref: "#/components/schemas/DriverAssignment"
+            - type: "null"
+        upcoming_stops:
+          type: array
+          items:
+            $ref: "#/components/schemas/DriverStopQueueSummary"
+        active_dispatches:
+          type: array
+          items:
+            $ref: "#/components/schemas/DispatchRecommendation"
+
+    DriverBoardingRequest:
+      type: object
+      required: [bus_id, stop_id, boarded, alighted]
+      properties:
+        bus_id:
+          type: string
+        stop_id:
+          type: string
+        boarded:
+          type: integer
+          minimum: 0
+        alighted:
+          type: integer
+          minimum: 0
+        served_request_ids:
+          type: array
+          items:
+            type: string
+            format: uuid
+        ts:
+          type: string
+          format: date-time
+
+    ScoreBreakdown:
+      type: object
+      required: [target_cpi_norm, headway_gap_norm, eta_proximity_norm, donor_slack_norm]
+      properties:
+        target_cpi_norm:
+          type: number
+          format: double
+        headway_gap_norm:
+          type: number
+          format: double
+        eta_proximity_norm:
+          type: number
+          format: double
+        donor_slack_norm:
+          type: number
+          format: double
+
+    ExpectedImpact:
+      type: object
+      required: [expected_cpi_delta, expected_crowd_reduction_pct, expected_wait_reduction_sec, passengers_relieved]
+      properties:
+        expected_cpi_delta:
+          type: number
+          format: double
+        expected_crowd_reduction_pct:
+          type: number
+          format: double
+        expected_wait_reduction_sec:
+          type: number
+          format: double
+        passengers_relieved:
+          type: integer
+
+    DispatchRecommendation:
+      type: object
+      required: [recommendation_id, route_id, bus_id, score, score_breakdown, expected_impact, status, created_at]
+      properties:
+        recommendation_id:
+          type: string
+          format: uuid
+        route_id:
+          type: string
+        from_route_id:
+          type: [string, "null"]
+        depot_id:
+          type: [string, "null"]
+        bus_id:
+          type: string
+        bus_ids:
+          type: array
+          items:
+            type: string
+        bus_count:
+          type: integer
+          minimum: 1
+          default: 1
+        to_pattern_id:
+          type: [string, "null"]
+        zone_name:
+          type: [string, "null"]
+        summary:
+          type: [string, "null"]
+        reason:
+          type: [string, "null"]
+        constraints_checked:
+          type: object
+          additionalProperties: true
+        forecast_hook_used:
+          type: [string, "null"]
+        score:
+          type: number
+          format: double
+        score_breakdown:
+          $ref: "#/components/schemas/ScoreBreakdown"
+        expected_impact:
+          $ref: "#/components/schemas/ExpectedImpact"
+        status:
+          $ref: "#/components/schemas/DispatchStatus"
+        created_at:
+          type: string
+          format: date-time
+        expires_at:
+          type: [string, "null"]
+          format: date-time
+
+    AdminDecisionRequest:
+      type: object
+      required: [action]
+      properties:
+        action:
+          $ref: "#/components/schemas/AdminAction"
+        reason:
+          type: [string, "null"]
+        override_payload:
+          type: [object, "null"]
+          additionalProperties: true
+
+    ManualDispatchRequest:
+      type: object
+      required: [bus_id, route_id]
+      properties:
+        bus_id:
+          type: string
+        route_id:
+          type: string
+        from_route_id:
+          type: [string, "null"]
+        reason:
+          type: [string, "null"]
+
+    AdminDecision:
+      type: object
+      required: [decision_id, admin_id, action, decided_at]
+      properties:
+        decision_id:
+          type: string
+          format: uuid
+        recommendation_id:
+          type: [string, "null"]
+          format: uuid
+        admin_id:
+          type: string
+        action:
+          $ref: "#/components/schemas/AdminAction"
+        reason:
+          type: [string, "null"]
+        override_payload:
+          type: [object, "null"]
+          additionalProperties: true
+        decided_at:
+          type: string
+          format: date-time
+
+    AdminOverviewMetrics:
+      type: object
+      required:
+        - ts
+        - avg_cpi
+        - total_waiting
+        - total_unserved
+        - avg_wait
+        - max_wait
+        - wait_p95
+        - wait_gini
+        - crowd_reduction_pct
+        - fleet_utilization_ops_pct
+        - fleet_utilization_cap_pct
+        - active_buses
+        - total_buses
+        - active_anomalies
+      properties:
+        ts:
+          type: string
+          format: date-time
+        avg_cpi:
+          type: number
+          format: double
+        total_waiting:
+          type: integer
+        total_unserved:
+          type: integer
+        avg_wait:
+          type: number
+          format: double
+        max_wait:
+          type: number
+          format: double
+        wait_p95:
+          type: number
+          format: double
+        wait_gini:
+          type: number
+          format: double
+        crowd_reduction_pct:
+          type: number
+          format: double
+        fleet_utilization_ops_pct:
+          type: number
+          format: double
+        fleet_utilization_cap_pct:
+          type: number
+          format: double
+        active_buses:
+          type: integer
+        total_buses:
+          type: integer
+        active_anomalies:
+          type: integer
+
+    WardSummary:
+      type: object
+      required: [ward_key, ward, population, weight, stop_count, avg_cpi, total_waiting]
+      properties:
+        ward_key:
+          type: string
+        ward:
+          type: string
+        population:
+          type: integer
+        weight:
+          type: number
+          format: double
+        stop_count:
+          type: integer
+        avg_cpi:
+          type: number
+          format: double
+        total_waiting:
+          type: integer
+
+    DepotSummary:
+      type: object
+      required: [depot_id, name, lat, lon, total_buses, active_buses]
+      properties:
+        depot_id:
+          type: string
+        name:
+          type: string
+        mobile_number:
+          type: [string, "null"]
+        email:
+          type: [string, "null"]
+        lat:
+          type: number
+          format: double
+        lon:
+          type: number
+          format: double
+        total_buses:
+          type: integer
+        active_buses:
+          type: integer
+
+    Anomaly:
+      type: object
+      required: [anomaly_id, type, severity, detected_at, details]
+      description: Detector-generated anomaly record from `anomalies` (never contains ground-truth labels).
+      properties:
+        anomaly_id:
+          type: string
+          format: uuid
+        type:
+          $ref: "#/components/schemas/AnomalyType"
+        bus_id:
+          type: [string, "null"]
+        route_id:
+          type: [string, "null"]
+        stop_id:
+          type: [string, "null"]
+        severity:
+          $ref: "#/components/schemas/AnomalySeverity"
+        confidence:
+          type: number
+          format: double
+          minimum: 0
+          maximum: 1
+        detected_at:
+          type: string
+          format: date-time
+        resolved_at:
+          type: [string, "null"]
+          format: date-time
+        details:
+          type: object
+          additionalProperties: true
+
+    DemoStartRequest:
+      type: object
+      properties:
+        scenario_name:
+          type: string
+          default: normal_weekday
+        speed_factor:
+          type: number
+          format: double
+          default: 60.0
+        seed:
+          type: [integer, "null"]
+
+    DemoSpeedRequest:
+      type: object
+      required: [speed_factor]
+      properties:
+        speed_factor:
+          type: number
+          format: double
+          minimum: 0.1
+
+    DemoStatusResponse:
+      type: object
+      required: [running, paused, speed_factor]
+      properties:
+        running:
+          type: boolean
+        paused:
+          type: boolean
+        scenario_name:
+          type: [string, "null"]
+        speed_factor:
+          type: number
+          format: double
+        sim_time_sec:
+          type: [integer, "null"]
+        sim_ts:
+          type: [string, "null"]
+        fair_triggered:
+          type: boolean
+        connected:
+          type: boolean
+
+    BusRegisterInput:
+      type: object
+      required: [bus_id, capacity, status]
+      properties:
+        bus_id:
+          type: string
+        route_id:
+          type: [string, "null"]
+        trip_id:
+          type: [string, "null"]
+        capacity:
+          type: integer
+          default: 50
+        status:
+          $ref: "#/components/schemas/BusStatus"
+
+    BusPositionInput:
+      type: object
+      required: [ts, bus_id, lat, lon, onboard_count]
+      properties:
+        ts:
+          type: string
+          format: date-time
+        bus_id:
+          type: string
+        route_id:
+          type: [string, "null"]
+        trip_id:
+          type: [string, "null"]
+        lat:
+          type: number
+          format: double
+        lon:
+          type: number
+          format: double
+        speed_kmh:
+          type: number
+          format: double
+          default: 0
+        heading_deg:
+          type: [number, "null"]
+          format: double
+        next_stop_id:
+          type: [string, "null"]
+        stop_sequence:
+          type: [integer, "null"]
+        onboard_count:
+          type: integer
+          minimum: 0
+
+    SensorCountInput:
+      type: object
+      required: [bus_id, stop_id, boarded, alighted, ts]
+      properties:
+        bus_id:
+          type: string
+        stop_id:
+          type: string
+        route_id:
+          type: [string, "null"]
+        trip_id:
+          type: [string, "null"]
+        boarded:
+          type: integer
+          minimum: 0
+        alighted:
+          type: integer
+          minimum: 0
+        ts:
+          type: string
+          format: date-time
+
+    TicketInput:
+      type: object
+      required: [origin_stop, bus_id, issued_at, source]
+      properties:
+        origin_stop:
+          type: string
+        destination_stop:
+          type: [string, "null"]
+        bus_id:
+          type: string
+        route_id:
+          type: [string, "null"]
+        trip_id:
+          type: [string, "null"]
+        passenger_id:
+          type: [string, "null"]
+          format: uuid
+        issued_at:
+          type: string
+          format: date-time
+        source:
+          $ref: "#/components/schemas/TicketSource"
+
+    AnomalyGroundTruthInput:
+      type: object
+      required: [type, detected_at, details]
+      description: Write-only simulator ground-truth label stored in `anomaly_ground_truth` (evaluation code only).
+      properties:
+        type:
+          $ref: "#/components/schemas/AnomalyType"
+        bus_id:
+          type: [string, "null"]
+        route_id:
+          type: [string, "null"]
+        stop_id:
+          type: [string, "null"]
+        severity:
+          $ref: "#/components/schemas/AnomalySeverity"
+          default: medium
+        detected_at:
+          type: string
+          format: date-time
+        details:
+          type: object
+          additionalProperties: true
+
+    IngestAck:
+      type: object
+      required: [accepted]
+      properties:
+        accepted:
+          type: integer
+          minimum: 0

@@ -1,0 +1,21 @@
+name: test_majestic_rain_surge
+split: test
+seed: 902
+description: >
+  HELD-OUT TEST SCENARIO: Morning rain slowdown combined with a Majestic hub surge
+  (unseen zone and compound city+zone parameters).
+events:
+  - type: city_surge
+    name: morning_rain
+    multiplier: 1.25
+    speed_factor: 0.72
+    start_time: "08:00"
+    end_time: "12:00"
+  - type: zone_surge
+    name: majestic_hub_surge
+    lat: 12.9775
+    lon: 77.5733
+    radius_km: 1.8
+    multiplier: 3.2
+    start_time: "08:30"
+    end_time: "11:30"

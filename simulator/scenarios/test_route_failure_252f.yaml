@@ -1,0 +1,11 @@
+name: test_route_failure_252f
+split: test
+seed: 903
+description: >
+  HELD-OUT TEST SCENARIO: Evening corridor failure on route 252-F (KBS <-> Peenya 2nd Stage;
+  <= 6% stop overlap with all train/val scenarios, never failed in train or val).
+events:
+  - type: route_failure
+    route: "252-F"
+    start_time: "17:00"
+    end_time: "20:00"

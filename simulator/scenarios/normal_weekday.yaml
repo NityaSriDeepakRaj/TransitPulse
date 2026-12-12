@@ -1,0 +1,5 @@
+name: normal_weekday
+split: train
+seed: 42
+description: Normal weekday baseline with no external surges or route failures.
+events: []

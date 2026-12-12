@@ -1,0 +1,15 @@
+name: basavanagudi_fair
+split: train
+seed: 42
+description: >
+  Basavanagudi Kadalekai Parishe fair: 4.0x passenger demand across all 64 pilot stops
+  within 2.0 km of Bull Temple (12.9427, 77.5678) from 17:00 to 20:00.
+events:
+  - type: zone_surge
+    name: bull_temple_fair
+    lat: 12.9427
+    lon: 77.5678
+    radius_km: 2.0
+    multiplier: 4.0
+    start_time: "17:00"
+    end_time: "20:00"

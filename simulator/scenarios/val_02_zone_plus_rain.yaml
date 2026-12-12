@@ -1,0 +1,19 @@
+name: val_02_zone_plus_rain
+split: val
+seed: 44095
+description: Generated val scenario (zone_plus_rain) from generator seed 2026.
+events:
+- type: zone_surge
+  name: bull_temple_surge
+  lat: 12.9427
+  lon: 77.5678
+  radius_km: 1.55
+  multiplier: 4.47
+  start_time: '17:00'
+  end_time: '20:00'
+- type: city_surge
+  name: monsoon_rain
+  multiplier: 1.3
+  speed_factor: 0.83
+  start_time: '16:00'
+  end_time: '20:00'

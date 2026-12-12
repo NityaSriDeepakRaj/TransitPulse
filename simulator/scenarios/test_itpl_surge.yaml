@@ -1,0 +1,15 @@
+name: test_itpl_surge
+split: test
+seed: 901
+description: >
+  HELD-OUT TEST SCENARIO: Evening IT-corridor tech-park surge at ITPL/Whitefield
+  (0% stop overlap with all train and val scenarios).
+events:
+  - type: zone_surge
+    name: itpl_corridor_surge
+    lat: 12.9850
+    lon: 77.7360
+    radius_km: 2.5
+    multiplier: 3.6
+    start_time: "17:30"
+    end_time: "20:30"

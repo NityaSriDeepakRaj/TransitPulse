@@ -1,0 +1,140 @@
+# TransitPulse Simulator Configuration (simulator/config.yaml)
+# Every operational parameter and synthetic demand assumption is documented here.
+# Shared system constants (bus capacity, priority weights, aging) are loaded from
+# ../contracts/constants.yaml so there is a single source of truth.
+
+simulation:
+  # Random seed for reproducible Poisson arrivals, priority classes, OD sampling, and noise.
+  seed: 42
+  # Day of week simulated against GTFS service_id bitmap (0=Mon .. 6=Sun; 0 = typical weekday).
+  day_of_week: 0
+  # Simulated window in seconds from service-day midnight [00:00, 25:00) to finish post-midnight trips.
+  start_sec: 0
+  end_sec: 90000
+  # Discrete simulation step in seconds (matches snapshot cadence; arrivals use continuous timestamps inside tick).
+  tick_sec: 10
+  # Interval in simulated seconds for emitting bus_positions telemetry along active trips.
+  bus_position_interval_sec: 30
+  # Playback speed: 0.0 = run as fast as possible (batch); 1.0 = wall-clock real time; 60.0 = 60x.
+  simulation_speed: 0.0
+  # BEHAVIOURAL ASSUMPTIONS (also documented in docs/assumptions.md):
+  # 1. First-bus boarding: riders board the FIRST arriving bus on ANY route/pattern
+  #    whose remaining stops include their destination (not tied to a single route).
+  # 2. Boarding discipline at stops: "fifo" (baseline fixed-schedule) or "priority" (priority + aging).
+  # 3. Bus capacity: 50 passengers (seated + standing), read from contracts/constants.yaml.
+  # 4. Patience / reneging: waiting riders abandon after mean 2700 s (45 min) +- 600 s jitter.
+  boarding_order: "fifo"
+  # Routes excluded from OD, arrivals, and scheduled simulation (matched by route_short_name or route_id).
+  # V-DIVYA DARSHANA-4 is a 2-trip/day special circular sightseeing service ending before 11:00 AM;
+  # excluding it avoids artificial unserved/long-wait distortion on regular commuter corridors.
+  exclude_routes:
+    - "V-DIVYA DARSHANA-4"
+
+demand:
+  # Network-wide arrival scale (passengers/hour across all origin-eligible stops when
+  # hourly_multiplier == 1.0 and event_multiplier == 1.0).
+  # CALIBRATION TARGET (fixed-schedule weekday baseline, NOT tuned against AI dispatch):
+  # Weekday morning (08-10) and evening (17-20) peaks should reach p90 segment load factor
+  # of ~80-100%, while off-peak midday/night mean load is clearly lower (visible daily shape).
+  # Calibrated at 16,500 pax/hr: morning peak p90 = 86%, evening peak p90 = 84-100%,
+  # midday off-peak mean = 21-25% (p90 = 46-56%).
+  base_rate: 16500.0
+
+  # ASSUMPTION: Double-peak urban commute hourly multipliers (mean across 24h = 1.00).
+  # Metro hourly ridership was deliberately skipped (see CONTEXT.md Section 7.1), so
+  # morning peak (~08-10) and evening peak (~17-20) are modeled explicitly here.
+  hourly_multipliers:
+    0: 0.05
+    1: 0.03
+    2: 0.02
+    3: 0.03
+    4: 0.15
+    5: 0.45
+    6: 0.90
+    7: 1.45
+    8: 1.95   # Morning peak
+    9: 2.00   # Morning peak
+    10: 1.55
+    11: 1.05
+    12: 1.05
+    13: 1.05
+    14: 0.95
+    15: 1.15
+    16: 1.47
+    17: 1.90  # Evening peak
+    18: 2.10  # Evening peak
+    19: 1.95  # Evening peak
+    20: 1.35
+    21: 0.85
+    22: 0.40
+    23: 0.15
+
+  # Default scenario event multiplier (1.0 = normal weekday; >1.0 in Basavanagudi fair zone in Step 3+).
+  event_multiplier: 1.0
+
+  # ASSUMPTION: Optional interchange demand uplift (default 1.0 across all stops).
+  # Allows boosting specific hub stop_names (case-insensitive substring or exact name)
+  # without modifying cleaned stop_weights.csv. Set default=1.0 and empty overrides for neutral baseline.
+  interchange_multiplier:
+    default: 1.0
+    per_stop_name: {}
+    # Example overrides (commented out by default):
+    #   "Kempegowda Bus Station": 1.15
+    #   "Central Silk Board": 1.15
+
+  # ASSUMPTION: Priority class distribution for generated passengers (must sum to 1.0).
+  # Grounded in CONTEXT.md Section 10 (~8% senior, ~4% disabled, ~10% student, ~78% general).
+  priority_shares:
+    general: 0.78
+    student: 0.10
+    senior: 0.08
+    disabled: 0.04
+
+  # ASSUMPTION: Queue reneging / patience before a waiting passenger abandons the queue.
+  # 2700 s = 45 minutes mean patience with +-600 s uniform jitter (clamped >= 300 s).
+  patience:
+    mean_sec: 2700.0
+    jitter_sec: 600.0
+    min_sec: 300.0
+
+od_model:
+  # ASSUMPTION: Exponential distance decay (km) favoring nearby/medium-hop downstream stops
+  # along a pattern serving the origin, multiplied by destination stop's w_ward_routes share.
+  distance_decay_km: 4.0
+  min_downstream_hops: 1
+  dest_weight_floor: 1.0e-5
+
+fleet:
+  # Loaded dynamically from contracts/constants.yaml (fleet.default_bus_capacity = 50).
+  # Kept here as documentation; runtime code reads contracts/constants.yaml directly.
+  capacity_source: "contracts/constants.yaml#fleet.default_bus_capacity"
+  # Minimum turnaround buffer (seconds) before reusing a bus on a subsequent trip of the same route.
+  turnaround_buffer_sec: 120
+
+# Step 3: Ticketing, smartcard pass taps, door APC sensors, and labeled anomaly injection
+ticketing:
+  # ASSUMPTION: Share of boardings that use a BMTC pass tap (destination_stop = NULL)
+  # rather than a point-to-point ticket (origin_stop + destination_stop).
+  pass_holder_share: 0.35
+
+sensors:
+  # ASSUMPTION: Per-stop door APC sensor random noise rates on non-faulty buses.
+  # miscount_prob applies a +-1 passenger error (clamped >= 0) independently to boarded/alighted.
+  miscount_prob: 0.04
+  # dropout_prob sets an occasional transient (0, 0) read on a single stop visit.
+  dropout_prob: 0.01
+
+anomalies:
+  # Ground-truth injected anomalies written ONLY to evaluation labels (is_injected_label = true).
+  # Detectors MUST NEVER read these labels.
+  # (a) Missing tickets: share of trips where conductor skips issuing some tickets/taps.
+  missing_tickets_trip_share: 0.05
+  missing_ticket_boarding_prob: 0.60
+  # (b) Slow ticketing: share of trips where ticket/tap timestamps lag by 2-4 stops.
+  slow_ticketing_trip_share: 0.03
+  slow_ticketing_delay_stops_min: 2
+  slow_ticketing_delay_stops_max: 4
+  # (c) Over-travel: share of point-to-point tickets issued to an earlier stop than actual alighting.
+  over_travel_passenger_share: 0.04
+  # (d) Sensor fault (distractor): share of buses experiencing a 1-trip stuck or zero APC read fault.
+  sensor_fault_bus_share: 0.03

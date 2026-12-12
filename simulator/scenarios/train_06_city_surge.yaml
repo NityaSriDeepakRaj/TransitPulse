@@ -1,0 +1,11 @@
+name: train_06_city_surge
+split: train
+seed: 10068
+description: Generated train scenario (city_surge) from generator seed 2026.
+events:
+- type: city_surge
+  name: monsoon_rain
+  multiplier: 1.31
+  speed_factor: 0.74
+  start_time: '12:00'
+  end_time: '16:00'

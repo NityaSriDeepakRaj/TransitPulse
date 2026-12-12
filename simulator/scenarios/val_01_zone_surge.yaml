@@ -1,0 +1,13 @@
+name: val_01_zone_surge
+split: val
+seed: 2271
+description: Generated val scenario (zone_surge) from generator seed 2026.
+events:
+- type: zone_surge
+  name: banashankari_surge
+  lat: 12.9178
+  lon: 77.5727
+  radius_km: 1.5
+  multiplier: 2.7
+  start_time: '16:00'
+  end_time: '18:00'
