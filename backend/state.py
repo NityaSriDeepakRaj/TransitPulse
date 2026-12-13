@@ -285,18 +285,35 @@ class RuntimeState:
         self.sensor_counts: list[SensorCountRecord] = []
         self.latest_crowd: dict[str, CrowdSnapshotRecord] = {}
         self.crowd_history: dict[str, deque[CrowdSnapshotRecord]] = defaultdict(lambda: deque(maxlen=120))
+        self.stop_arrival_times: dict[str, deque[datetime]] = defaultdict(lambda: deque(maxlen=1500))
+        self.seen_arrival_ids: set[str] = set()
         self.latest_route_cpi: dict[str, dict[str, Any]] = {}
         self.baseline_avg_cpi: float | None = None
 
         self.recommendations: dict[str, DispatchRecommendationRecord] = {}
+        self.preview_cache: dict[str, dict[str, Any]] = {}
         self.decisions: list[AdminDecisionRecord] = []
         self.anomalies: dict[str, AnomalyRecord] = {}
         self.reconciled_keys: set[tuple[str, str, str, str]] = set()  # (type, bus_id, trip_id, stop_id)
+
+        # DB write throttling watermarks (live state & WebSockets remain unthrottled)
+        self.last_db_snapshot_ts: dict[str, datetime] = {}
+        self.last_db_pos_ts: dict[str, datetime] = {}
 
         self.current_clock: datetime | None = None
 
     def now(self) -> datetime:
         return self.current_clock or datetime.now(timezone.utc)
+
+    def record_stop_arrival(self, stop_id: str, request_id: str, created_at: datetime) -> None:
+        """Track unique passenger queue arrivals per stop for trailing 5/10/15-min ML features."""
+        with self.lock:
+            if request_id in self.seen_arrival_ids:
+                return
+            if len(self.seen_arrival_ids) > 100000:
+                self.seen_arrival_ids.clear()
+            self.seen_arrival_ids.add(request_id)
+            self.stop_arrival_times[stop_id].append(created_at)
 
     def clear_runtime(self) -> None:
         """Reset all live operational state while keeping static network and accounts."""
@@ -313,12 +330,17 @@ class RuntimeState:
             self.sensor_counts.clear()
             self.latest_crowd.clear()
             self.crowd_history.clear()
+            self.stop_arrival_times.clear()
+            self.seen_arrival_ids.clear()
             self.latest_route_cpi.clear()
             self.baseline_avg_cpi = None
             self.recommendations.clear()
+            self.preview_cache.clear()
             self.decisions.clear()
             self.anomalies.clear()
             self.reconciled_keys.clear()
+            self.last_db_snapshot_ts.clear()
+            self.last_db_pos_ts.clear()
             self.current_clock = None
 
     def load_static_from_csv(self, cleaned_dir: Path | None = None, reference_dir: Path | None = None) -> None:

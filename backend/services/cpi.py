@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 from datetime import datetime, timedelta
 from typing import Any
 
@@ -9,6 +10,7 @@ import numpy as np
 
 from backend.config import Constants
 from backend.db import Database
+from backend.ml.features import compute_five_term_cpi
 from backend.state import CrowdSnapshotRecord, RuntimeState, format_iso_dt
 from backend.ws import WebSocketManager
 
@@ -67,8 +69,6 @@ def compute_stop_snapshot(
         for e in etas
         if int(e["eta_sec"]) <= constants.horizon_sec
     )
-    c_avail = max(constants.min_available_seats_floor, avail_seats_sum)
-
     if waiting == 0 and unserved == 0:
         return CrowdSnapshotRecord(
             stop_id=stop_id,
@@ -92,28 +92,14 @@ def compute_stop_snapshot(
     else:
         wait_p95 = avg_wait = max_wait = wait_gini = 0.0
 
-    t_density = min(1.0, max(0.0, waiting / float(constants.default_bus_capacity)))
-    t_wait = min(
-        1.0,
-        max(0.0, wait_p95 / (constants.wait_saturation_multiplier * float(constants.horizon_sec))),
+    cpi = compute_five_term_cpi(
+        waiting=waiting,
+        unserved=unserved,
+        wait_p95=wait_p95,
+        growth_rate=growth_rate,
+        avail_seats_sum=avail_seats_sum,
+        constants=constants,
     )
-    t_shortage = (
-        min(1.0, max(0.0, max(0.0, waiting - c_avail) / float(waiting)))
-        if waiting > 0
-        else 0.0
-    )
-    t_growth = min(1.0, max(0.0, growth_rate / float(constants.growth_ref_rate_per_min)))
-    t_unserved = min(1.0, max(0.0, unserved / float(constants.unserved_ref_count)))
-
-    w = constants.cpi_weights
-    cpi = 100.0 * (
-        w["density"] * t_density
-        + w["wait_time"] * t_wait
-        + w["capacity_shortage"] * t_shortage
-        + w["growth_rate"] * t_growth
-        + w["unserved"] * t_unserved
-    )
-    cpi = round(min(100.0, max(0.0, cpi)), 2)
 
     return CrowdSnapshotRecord(
         stop_id=stop_id,
@@ -197,16 +183,30 @@ async def run_cpi_update_cycle(
     db: Database,
     ws: WebSocketManager,
     now_dt: datetime | None = None,
+    db_interval_sec: int = 30,
+    db_cpi_threshold: float = 15.0,
 ) -> tuple[list[CrowdSnapshotRecord], list[dict[str, Any]]]:
-    """Compute CPI per stop and route, persist non-trivial snapshots to DB, and broadcast via WebSocket."""
+    """Compute CPI per stop and route, persist throttled snapshots to DB, and broadcast live via WebSocket."""
     ts = now_dt or state.now()
     snapshots, route_summaries = compute_all_cpi_snapshots(state, now_dt=ts)
-    to_persist = [s for s in snapshots if s.waiting > 0 or s.cpi > 0]
+
+    # Throttle DB writes: only every `db_interval_sec` (e.g. 30s) and only for stops >= `db_cpi_threshold`
+    to_persist: list[CrowdSnapshotRecord] = []
+    with state.lock:
+        for snap in snapshots:
+            if snap.cpi < db_cpi_threshold:
+                continue
+            last_ts = state.last_db_snapshot_ts.get(snap.stop_id)
+            if last_ts is None or (ts - last_ts).total_seconds() >= db_interval_sec:
+                state.last_db_snapshot_ts[snap.stop_id] = ts
+                to_persist.append(snap)
     if to_persist:
-        db.insert_crowd_snapshots(to_persist)
+        await asyncio.to_thread(db.insert_crowd_snapshots, to_persist)
 
     ts_iso = format_iso_dt(ts)
-    for snap in to_persist:
+    for snap in snapshots:
+        if snap.waiting == 0 and snap.cpi == 0:
+            continue
         with state.lock:
             reqs = [
                 r

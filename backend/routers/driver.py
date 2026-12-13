@@ -84,13 +84,26 @@ def get_driver_trip_context(
             ts=format_iso_dt(bus.ts) if bus.ts else None,
         )
 
-        # Upcoming stops for assigned route
+        # Upcoming stops for assigned route (starting from bus.next_stop_id when available)
         route_id = assignment.route_id if assignment else bus.current_route_id
         upcoming: list[DriverStopQueueSummaryOut] = []
         if route_id:
             r_stops = state.route_stops.get(route_id, [])
+            selected_stops = r_stops
+            if bus.next_stop_id:
+                match_pat = next(
+                    (rs.pattern_id for rs in r_stops if rs.stop_id == bus.next_stop_id),
+                    None,
+                )
+                if match_pat is not None:
+                    pat_stops = [rs for rs in r_stops if rs.pattern_id == match_pat]
+                    start_idx = next(
+                        (i for i, rs in enumerate(pat_stops) if rs.stop_id == bus.next_stop_id),
+                        0,
+                    )
+                    selected_stops = pat_stops[start_idx:]
             seen_sids: set[str] = set()
-            for rs in r_stops:
+            for rs in selected_stops:
                 if rs.stop_id in seen_sids:
                     continue
                 seen_sids.add(rs.stop_id)

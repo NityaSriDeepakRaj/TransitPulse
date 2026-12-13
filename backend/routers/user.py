@@ -91,6 +91,7 @@ async def create_queue_request(
     with state.lock:
         state.passengers[passenger_id] = body.priority_class
         state.queue_requests[req_id] = req
+    state.record_stop_arrival(stop_id, req_id, now_dt)
 
     db.upsert_queue_requests([req])
 

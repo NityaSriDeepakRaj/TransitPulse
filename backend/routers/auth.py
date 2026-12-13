@@ -1,19 +1,20 @@
-"""Auth endpoints (/auth/login, /auth/me)."""
+"""Auth endpoints (/auth/login, /auth/guest, /auth/me)."""
 
 from __future__ import annotations
 
 import uuid
 
-from fastapi import APIRouter, Depends, HTTPException, Request, status
+from fastapi import APIRouter, Body, Depends, HTTPException, Request, status
 
 from backend.auth import (
     AuthPrincipal,
     create_access_token,
+    generate_guest_display_name,
     get_current_principal,
     normalize_role,
     verify_password,
 )
-from backend.models import AuthMeResponse, DriverAssignment, LoginRequest, LoginResponse
+from backend.models import AuthMeResponse, DriverAssignment, GuestLoginRequest, LoginRequest, LoginResponse
 from backend.state import RuntimeState, format_iso_dt
 
 router = APIRouter(prefix="/auth", tags=["Auth"])
@@ -30,6 +31,39 @@ def _assignment_to_model(a) -> DriverAssignment | None:
         trip_id=a.trip_id,
         valid_from=format_iso_dt(a.valid_from),
         valid_to=format_iso_dt(a.valid_to) if a.valid_to else None,
+    )
+
+
+@router.post("/guest", response_model=LoginResponse)
+def guest_login(
+    request: Request,
+    body: GuestLoginRequest | None = Body(default=None),
+) -> LoginResponse:
+    """Issue a zero-credential anonymous passenger guest JWT with a random display name."""
+    state: RuntimeState = request.app.state.state
+    db = request.app.state.db
+    settings = request.app.state.settings
+
+    priority_class = body.priority_class if body is not None else "general"
+    pid = str(uuid.uuid4())
+    display_name = generate_guest_display_name()
+
+    with state.lock:
+        state.passengers[pid] = priority_class
+    db.create_passenger(pid, priority_class)
+
+    principal = AuthPrincipal(
+        role="passenger",
+        subject_id=pid,
+        display_name=display_name,
+        priority_class=priority_class,
+    )
+    token = create_access_token(principal, settings.jwt_secret, settings.jwt_exp_minutes)
+    return LoginResponse(
+        access_token=token,
+        role="passenger",
+        subject_id=pid,
+        display_name=display_name,
     )
 
 

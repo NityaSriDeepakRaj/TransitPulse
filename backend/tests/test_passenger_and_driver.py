@@ -90,3 +90,50 @@ def test_driver_assignment_and_websocket_push_on_accept(test_ctx) -> None:
     asgn_after = client.get("/api/v1/driver/assignment", headers=drv_hdr)
     assert asgn_after.status_code == 200
     assert asgn_after.json()["route_id"] == "R_FAIR"
+
+
+def test_ingest_queue_request_ws_includes_wait_sec_and_rank(test_ctx) -> None:
+    client, _app, state, _sim = test_ctx
+    pax_hdr = auth_header(client, "passenger", priority_class="general")
+    pax_token = pax_hdr["Authorization"].split(" ", 1)[1]
+    sim_hdr = auth_header(client, "simulator", "simulator", "sim123")
+
+    join_resp = client.post(
+        "/api/v1/queue-requests",
+        json={"stop_id": "S_FAIR_1", "priority_class": "general"},
+        headers=pax_hdr,
+    )
+    assert join_resp.status_code == 201
+    req_data = join_resp.json()
+    rid = req_data["request_id"]
+
+    with client.websocket_connect(f"/ws/user?token={pax_token}") as ws:
+        ws.send_json(
+            {
+                "event_type": "client.subscribe",
+                "payload": {"channels": [f"request:{rid}"]},
+            }
+        )
+        # Advance clock by 45s and ingest bypass update -> WS payload must preserve wait_sec >= 45 and rank
+        state.current_clock = state.now() + timedelta(seconds=45)
+        ing = client.post(
+            "/api/v1/ingest/queue-requests",
+            json={
+                "items": [
+                    {
+                        "request_id": rid,
+                        "stop_id": "S_FAIR_1",
+                        "priority_class": "general",
+                        "status": "bypassed",
+                        "bypass_count": 1,
+                    }
+                ]
+            },
+            headers=sim_hdr,
+        )
+        assert ing.status_code == 202
+        msg = ws.receive_json()
+        assert msg["event_type"] == "queue.request.updated"
+        assert msg["payload"]["request_id"] == rid
+        assert msg["payload"]["wait_sec"] >= 45.0
+        assert msg["payload"]["queue_rank"] == 1

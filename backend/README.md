@@ -15,17 +15,14 @@ backend\.venv\Scripts\python.exe -m pip install -r backend\requirements.txt
 backend\.venv\Scripts\uvicorn.exe backend.app:app --host 0.0.0.0 --port 8000
 ```
 
-## Run Fast Tests
+## Run Fast Tests & End-to-End Smoke Test
 
 ```powershell
 backend\.venv\Scripts\pytest.exe backend\tests -v
+backend\.venv\Scripts\python.exe scripts\smoke_e2e.py
 ```
 
-## Seeded Demo Accounts
+## Demo Accounts & Guest Auth
 
-| Role | Username | Password |
-|---|---|---|
-| `admin` | `admin` | `admin123` |
-| `simulator` | `simulator` | `sim123` |
-| `driver` | `driver1` .. `driver5` | `driver123` |
-| `user` / `passenger` | *(anonymous, no username/password)* | — |
+- Credentials for `admin`, `simulator`, and `driver1`–`driver5` are read from `.env` (`DEMO_ADMIN_PASSWORD`, `DEMO_SIMULATOR_PASSWORD`, `DEMO_DRIVER_PASSWORD`, templated in `.env.example`).
+- Commuters can obtain a zero-credential guest JWT with a random display name and `passenger` role via `POST /api/v1/auth/guest`.

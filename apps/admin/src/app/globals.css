@@ -1,0 +1,91 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+:root {
+  --bg: #f6f7f9;
+  --surface: #ffffff;
+  --surface-subtle: #f1f3f6;
+  --border: #e3e6eb;
+  --text: #1f2933;
+  --muted: #6b7683;
+  --accent: #2f5d62;
+  --accent-hover: #254b4f;
+  --accent-soft: #eef4f4;
+  --info: #4a6fa5;
+  --sev-low: #5b8c6e;
+  --sev-moderate: #c9a24b;
+  --sev-high: #c6713f;
+  --sev-critical: #b0443c;
+}
+
+* {
+  box-sizing: border-box;
+}
+
+html,
+body {
+  background-color: var(--bg);
+  color: var(--text);
+  font-family: "Inter", "Segoe UI", system-ui, -apple-system, BlinkMacSystemFont, "Helvetica Neue", Arial, sans-serif;
+  -webkit-font-smoothing: antialiased;
+  -moz-osx-font-smoothing: grayscale;
+}
+
+/* Custom subtle scrollbars */
+::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+::-webkit-scrollbar-thumb {
+  background: #d0d5dd;
+  border-radius: 9999px;
+}
+::-webkit-scrollbar-thumb:hover {
+  background: #b0b7c3;
+}
+
+/* Slow calm pulse for fast-growing stops on the map (respects reduced motion) */
+@keyframes calm-pulse {
+  0%,
+  100% {
+    transform: scale(1);
+    opacity: 0.72;
+  }
+  50% {
+    transform: scale(1.45);
+    opacity: 0.25;
+  }
+}
+
+.tp-pulse-ring {
+  animation: calm-pulse 2s ease-in-out infinite;
+  transform-origin: center;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .tp-pulse-ring {
+    animation: none;
+  }
+}
+
+/* Leaflet overrides to keep map calm and aligned with design system */
+.leaflet-container {
+  font-family: inherit;
+  background-color: #eef1f4;
+}
+
+.leaflet-popup-content-wrapper {
+  border-radius: 12px;
+  border: 1px solid var(--border);
+  box-shadow: 0 4px 16px rgba(31, 41, 51, 0.08);
+  color: var(--text);
+}
+
+.leaflet-popup-tip {
+  box-shadow: none;
+  border: 1px solid var(--border);
+}

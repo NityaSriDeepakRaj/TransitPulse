@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import secrets
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -28,6 +29,7 @@ class Constants:
     min_deadhead_sec: int
     horizon_sec: int
     min_available_seats_floor: int
+    density_ref_count: int
     growth_window_sec: int
     growth_ref_rate_per_min: float
     unserved_ref_count: int
@@ -49,6 +51,12 @@ class Settings:
     cors_origins: list[str]
     simulator_url: str
     cpi_interval_sec: int
+    db_snapshot_interval_sec: int
+    db_snapshot_cpi_threshold: float
+    db_position_sample_interval_sec: int
+    demo_admin_password: str
+    demo_driver_password: str
+    demo_simulator_password: str
     constants: Constants
 
 
@@ -73,6 +81,7 @@ def load_constants(path: Path = CONSTANTS_PATH) -> Constants:
         min_deadhead_sec=int(reass["min_deadhead_sec"]),
         horizon_sec=int(sla["horizon_sec"]),
         min_available_seats_floor=int(sla["min_available_seats_floor"]),
+        density_ref_count=int(sla.get("density_ref_count", 250)),
         growth_window_sec=int(sla["growth_window_sec"]),
         growth_ref_rate_per_min=float(sla["growth_ref_rate_per_min"]),
         unserved_ref_count=int(sla["unserved_ref_count"]),
@@ -95,12 +104,19 @@ def load_settings() -> Settings:
     cors_origins = ["*"] if cors_raw == "*" else [o.strip() for o in cors_raw.split(",") if o.strip()]
 
     constants = load_constants()
+    jwt_secret = os.environ.get("JWT_SECRET", "").strip() or secrets.token_hex(32)
     return Settings(
         database_url=os.environ.get("DATABASE_URL", "").strip(),
-        jwt_secret=os.environ.get("JWT_SECRET", "transitpulse-dev-secret-change-me-32bytes-min").strip(),
+        jwt_secret=jwt_secret,
         jwt_exp_minutes=int(os.environ.get("JWT_EXP_MINUTES", "720")),
         cors_origins=cors_origins,
         simulator_url=os.environ.get("SIMULATOR_URL", "http://127.0.0.1:8100").strip().rstrip("/"),
         cpi_interval_sec=int(os.environ.get("CPI_INTERVAL_SEC", str(constants.snapshot_interval_sec))),
+        db_snapshot_interval_sec=int(os.environ.get("DB_SNAPSHOT_INTERVAL_SEC", "30")),
+        db_snapshot_cpi_threshold=float(os.environ.get("DB_SNAPSHOT_CPI_THRESHOLD", "15.0")),
+        db_position_sample_interval_sec=int(os.environ.get("DB_POSITION_SAMPLE_INTERVAL_SEC", "30")),
+        demo_admin_password=os.environ.get("DEMO_ADMIN_PASSWORD", "").strip(),
+        demo_driver_password=os.environ.get("DEMO_DRIVER_PASSWORD", "").strip(),
+        demo_simulator_password=os.environ.get("DEMO_SIMULATOR_PASSWORD", "").strip(),
         constants=constants,
     )

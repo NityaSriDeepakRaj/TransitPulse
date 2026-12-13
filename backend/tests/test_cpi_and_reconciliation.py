@@ -20,8 +20,8 @@ def test_cpi_five_terms_and_route_summary(test_ctx) -> None:
     assert snap_empty.cpi == 0.0
     assert snap_empty.waiting == 0
 
-    # Add 25 waiting passengers (10 bypassed, waiting 900s) at S_FAIR_1
-    for i in range(25):
+    # Add 75 waiting passengers (35 bypassed, waiting 900s) at S_FAIR_1 (exceeds 40 seats on BUS-FAIR-01)
+    for i in range(75):
         state.queue_requests[f"r-{i}"] = QueueRequestRecord(
             request_id=f"r-{i}",
             passenger_id=None,
@@ -29,21 +29,22 @@ def test_cpi_five_terms_and_route_summary(test_ctx) -> None:
             route_id=None,
             destination_stop_id="S_CORR_1",
             priority_class="general",
-            status="bypassed" if i < 10 else "waiting",
-            bypass_count=1 if i < 10 else 0,
+            status="bypassed" if i < 35 else "waiting",
+            bypass_count=1 if i < 35 else 0,
             created_at=now_dt - timedelta(seconds=900),
         )
 
     snaps, route_summaries = compute_all_cpi_snapshots(state, now_dt=now_dt)
     fair_snap = next(s for s in snaps if s.stop_id == "S_FAIR_1")
-    # Density: 25/50=0.5 (w=0.25 -> 12.5); Wait: 900/1800=0.5 (w=0.25 -> 12.5);
-    # Unserved: 10/25=0.4 (w=0.15 -> 6.0); Shortage >= 0 -> CPI > 30
-    assert fair_snap.waiting == 25
-    assert fair_snap.unserved == 10
-    assert 30.0 <= fair_snap.cpi <= 100.0
+    # Calibrated constants (density_ref=250, unserved_ref=250, wait_mult=4.0):
+    # Density: 75/250=0.30 (w=0.25 -> 7.5); Wait: 900/3600=0.25 (w=0.15 -> 3.75);
+    # Shortage: (75-40)/75=0.467 (w=0.15 -> 7.0); Unserved: 35/250=0.14 (w=0.25 -> 3.5) => ~21.75
+    assert fair_snap.waiting == 75
+    assert fair_snap.unserved == 35
+    assert 18.0 <= fair_snap.cpi <= 40.0
 
     r_fair_summary = next(r for r in route_summaries if r["route_id"] == "R_FAIR")
-    assert r_fair_summary["total_waiting"] == 25
+    assert r_fair_summary["total_waiting"] == 75
     assert r_fair_summary["max_cpi"] == fair_snap.cpi
 
 
@@ -149,3 +150,71 @@ def test_reconciliation_ignores_small_sensor_noise_and_admin_ws_receives_cpi(tes
         msg1 = ws.receive_json()
         msg2 = ws.receive_json()
         assert {msg1["event_type"], msg2["event_type"]} == {"stop.crowd.updated", "route.cpi.updated"}
+
+
+def test_db_write_throttling_for_snapshots_and_positions(test_ctx) -> None:
+    client, app, state, _sim = test_ctx
+    from backend.services.cpi import run_cpi_update_cycle
+
+    persisted_snaps: list[int] = []
+    persisted_pos: list[int] = []
+    orig_snap = app.state.db.insert_crowd_snapshots
+    orig_pos = app.state.db.insert_positions
+    app.state.db.insert_crowd_snapshots = lambda items: persisted_snaps.append(len(items))
+    app.state.db.insert_positions = lambda rows: persisted_pos.append(len(rows))
+
+    try:
+        now_dt = state.now()
+        # Low-CPI stop (< 15.0) should stay in memory/WS and NOT write to DB
+        state.queue_requests["low-q"] = QueueRequestRecord(
+            request_id="low-q",
+            passenger_id=None,
+            stop_id="S_DONOR_1",
+            route_id=None,
+            destination_stop_id="S_DONOR_2",
+            priority_class="general",
+            status="waiting",
+            bypass_count=0,
+            created_at=now_dt - timedelta(seconds=10),
+        )
+        # High-CPI stop (>= 15.0 under calibrated constants)
+        for i in range(80):
+            state.queue_requests[f"hi-{i}"] = QueueRequestRecord(
+                request_id=f"hi-{i}",
+                passenger_id=None,
+                stop_id="S_FAIR_1",
+                route_id=None,
+                destination_stop_id="S_CORR_1",
+                priority_class="general",
+                status="bypassed" if i < 40 else "waiting",
+                bypass_count=1 if i < 40 else 0,
+                created_at=now_dt - timedelta(seconds=900),
+            )
+
+        assert client.portal is not None
+        # t=0: only S_FAIR_1 written (S_DONOR_1 below CPI threshold 15.0)
+        client.portal.call(run_cpi_update_cycle, state, app.state.db, app.state.ws, now_dt, 30, 15.0)
+        assert persisted_snaps == [1]
+
+        # t=+10s: throttled (< 30s) -> no DB write, even though live state updated
+        client.portal.call(run_cpi_update_cycle, state, app.state.db, app.state.ws, now_dt + timedelta(seconds=10), 30, 15.0)
+        assert persisted_snaps == [1]
+
+        # t=+35s: >= 30s -> writes S_FAIR_1 again
+        client.portal.call(run_cpi_update_cycle, state, app.state.db, app.state.ws, now_dt + timedelta(seconds=35), 30, 15.0)
+        assert persisted_snaps == [1, 1]
+
+        # Bus position throttling: 3 ticks 10s apart -> only t=0 and t=+30s written
+        sim_hdr = auth_header(client, "simulator", "simulator", "sim123")
+        for sec in (0, 10, 20, 30):
+            ts_str = (now_dt + timedelta(seconds=sec)).isoformat().replace("+00:00", "Z")
+            resp = client.post(
+                "/api/v1/ingest/positions",
+                json={"items": [{"ts": ts_str, "bus_id": "BUS-SAMPLE-1", "route_id": "R_FAIR", "lat": 12.94, "lon": 77.57, "onboard_count": sec}]},
+                headers=sim_hdr,
+            )
+            assert resp.status_code == 202
+        assert persisted_pos == [1, 0, 0, 1]
+    finally:
+        app.state.db.insert_crowd_snapshots = orig_snap
+        app.state.db.insert_positions = orig_pos

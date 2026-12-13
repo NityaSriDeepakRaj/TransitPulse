@@ -36,7 +36,7 @@ Nobody made a mistake. The schedule did exactly what it was designed to do.
 
 That is the real problem. Our buses run on timetables written months ago, and crowds do not read timetables. Fairs, rain, office closing time: the crowd shows up, and the fleet cannot respond, because nobody can see the crowd, and nobody has a fair way to decide who should be served first.
 
-Part of the problem is not how many buses there are. It is where they are at the moment people need them. BMTC runs about [7,000] buses *[verify against data/reference/fleet_performance.csv]*.
+Part of the problem is not how many buses there are. It is where they are at the moment people need them. BMTC holds 6,981 vehicles across 50 depots (`data/reference/fleet_performance.csv`, 2025–26, with 6,281 schedules operated).
 
 Lakshmi is a composite. But her wait is a number we can measure, and we measured it.
 
@@ -76,9 +76,9 @@ And privacy: anonymous IDs and a priority class. No faces. No names.
 
 | Beat | Action | What to say |
 |---|---|---|
-| 1 (15 s) | Admin dashboard, normal evening, calm muted network graph | "This is Bengaluru's bus network, [24] routes and [646] stops. Right now it is calm. Node size is how many people are waiting; colour is how crowded." |
+| 1 (15 s) | Admin dashboard, normal evening, calm muted network graph | "This is Bengaluru's bus network, 24 routes and 646 stops. Right now it is calm. Node size is how many people are waiting; colour is how crowded." |
 | 2 (20 s) | Start the **Basavanagudi fair** scenario in the simulator; nodes near Bull Temple grow and pulse | "Now the fair begins. Watch Basavanagudi. The nodes grow, the pressure index climbs, and the growing ones pulse." |
-| 3 (25 s) | A recommendation card appears: move [2] buses from the low-pressure route to the Basavanagudi corridor. Open **Why this?** | "TransitPulse recommends moving two buses off a quiet route. And here is why: these stops, this waiting time, this priority mix, an expected [X] minutes saved, and this is what it costs the route we take them from." |
+| 3 (25 s) | A recommendation card appears: move 3 buses from the low-pressure route to the Basavanagudi corridor. Open **Why this?** | "TransitPulse recommends moving buses off a quiet route. And here is why: these stops, this waiting time, this priority mix, an expected ~5 minutes saved, and this is what it costs the route we take them from." |
 | 4 (15 s) | Click **Accept**. Driver phone (held by S2) updates with the new route | "The officer accepts. The driver's phone now shows the new route. Nothing else, just where to go." |
 | 5 (15 s) | User phone (held by S2): pick Basavanagudi stop, join queue, timer starts, senior priority | "And this is Lakshmi's side: one tap, her timer starts, and as a senior citizen her priority is higher, but every minute she waits counts for her more." |
 | 6 (10 s) | Anomaly alert: sensor count above ticket count on one bus | "And here, sensors say forty-one people are on board, tickets say thirty-three. The system flags it before revenue is lost." |
@@ -93,7 +93,7 @@ And privacy: anonymous IDs and a priority class. No faces. No names.
 
 *[Slides 7, 8]*
 
-Does it work? We compared TransitPulse with today's approach, a fixed schedule, in our simulator. Same demand, same buses, [20] different random seeds. TransitPulse gave **[X]% lower average waiting time, [Y]% lower maximum wait**, the longest anyone waited, and **[Z]% fewer passengers left behind at full buses.** On scenarios the system never saw, a new fair and a broken route, it held at **[result]**.
+Does it work? Across **5 random seeds (`160` full-day simulator runs)** comparing our LightGBM-powered `TransitPulse` (with a simulated 60-second admin approval delay) against today's rigid fixed schedule on identical demand and fleet, on the **Basavanagudi fair (`1.0×`, `n = 5`)** TransitPulse delivered **20.8% lower average effective wait** (`566.9 → 449.0 s`), **18.3% lower p95 tail wait** (`2541.4 → 2077.3 s`), **29.4% lower wait in the fair zone**, and **57.4% fewer unserved passengers** (`6.92% → 2.95%`). Even when we cap human throughput at **6 grouped approvals per hour** (`TransitPulse-limited`, `n = 5`), operators still capture **12.0% lower average wait and 35.4% fewer unserved riders**. On our strongest unseen stress test, the **held-out Majestic rain surge (`n = 5`)**, TransitPulse held at **18.5% lower average wait, 35.3% lower focus-zone wait, and 58.9% fewer unserved riders** (and `-20.9%` wait / `-66.5%` unserved on held-out route failure `252-F`). To be completely candid: an instant, zero-delay greedy dispatcher moves buses faster on raw wait time (`409.5 s` vs `449.0 s`), but requires ~920+ ungrouped approvals per day; our contribution is human-approved, explainable rebalancing that preserves operator oversight.
 
 Now, being honest. Our passenger demand is synthetic, calibrated to real Bengaluru stops, routes and ward populations. We are not claiming real-world numbers. We are claiming the method works, and the design accepts real feeds the day we get them.
 
@@ -135,7 +135,7 @@ Use the app's muted palette (off-white, one teal accent, sage/amber/brick for se
 | Is it fair, or does it just favour big crowds? | Priority classes plus aging mean a small stop with a long-waiting senior still gets served. We report max wait and the spread of waiting times, not only averages. |
 | What about privacy? | Anonymous IDs and a priority class only; live location is converted to the nearest stop and not stored; no facial recognition. |
 | What if sensors fail? | We treat tickets and sensors as cross-checks, flag disagreements, and fall back to ticket data. A distractor test (sensor faults) is in our simulation. |
-| How would it scale to all of BMTC? | The model works per corridor, so it scales by adding corridors. The pilot has [24] routes and [646] stops. |
+| How would it scale to all of BMTC? | The model works per corridor, so it scales by adding corridors. The pilot has 24 routes and 646 stops. |
 | Cost and effort to deploy? | Door sensors and ticketing machines are largely already in use at BMTC [verify]; the new part is software. |
 | How do you know the improvement isn't from your own simulator? | The baseline runs on the same simulated demand and seeds, and we test on held-out scenarios with a demand-scale sensitivity check (0.5×, 1×, 1.5×). |
 
@@ -160,11 +160,11 @@ Use the app's muted palette (off-white, one teal accent, sage/amber/brick for se
 
 ## 7. Fill-in checklist (update after Phase 6)
 
-- [ ] [X]% average wait reduction
-- [ ] [Y]% maximum wait reduction
-- [ ] [Z]% fewer left-behind passengers
-- [ ] Held-out scenario result
-- [ ] Number of seeds
-- [ ] Fleet size figure and its source
-- [ ] Minutes saved in the demo's recommendation card
+- [x] **20.8%** average effective wait reduction vs fixed schedule (`basavanagudi_fair@1.0`, `n = 5` seeds `42–46`, `lightgbm_cpi`; `21.2%` on `normal_weekday`, `21.3%` on `route_failure_401k`)
+- [x] **18.3%** p95 tail wait reduction on `basavanagudi_fair@1.0` (`n = 5`; `29.4%` focus-zone wait reduction; `16.4%` p95 / `35.3%` focus-zone wait reduction on held-out `test_majestic_rain_surge`; `0.0%` absolute max wait reduction because abandoned riders hit the `2700 s ± 600 s` patience ceiling)
+- [x] **57.4%** fewer unserved passengers on `basavanagudi_fair@1.0` (`n = 5`; `58.9%` on `test_majestic_rain_surge`, `66.5%` on `test_route_failure_252f`, `68.5%` on `test_itpl_surge`)
+- [x] Held-out scenarios (`n = 5` each, `lightgbm_cpi`): `test_majestic_rain_surge` (`-18.5%` eff. wait, `-35.3%` focus wait, `-58.9%` unserved), `test_route_failure_252f` (`-20.9%` eff. wait, `-23.2%` focus wait, `-66.5%` unserved), `test_itpl_surge` (`-20.4%` eff. wait, `-5.5%` focus wait — weak surge, `-68.5%` unserved)
+- [x] Number of seeds & runs: `n = 5` seeds (`42–46`) × `8` scenario/scales × `4` policies = `160` full-day runs (`docs/evaluation_results.csv`, `0` conservation errors); explicitly discloses that zero-delay `Greedy` beats `TransitPulse` on raw wait times at ~920+ ungrouped approvals/day
+- [x] Fleet size figure and its source: `6,981` vehicles held / `6,281` schedules operated across `50` depots (`data/reference/fleet_performance.csv`, 2025–26)
+- [x] Minutes saved in the demo's recommendation card: `~5 min` (`310 s` on Basavanagudi grouped dispatch)
 - [ ] Speaker names

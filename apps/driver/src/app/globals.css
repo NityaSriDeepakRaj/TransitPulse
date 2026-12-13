@@ -1,0 +1,82 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+:root {
+  --bg: #f6f7f9;
+  --surface: #ffffff;
+  --surface-subtle: #f1f3f6;
+  --border: #e3e6eb;
+  --text: #1f2933;
+  --muted: #6b7683;
+  --accent: #2f5d62;
+  --accent-hover: #254b4f;
+  --accent-soft: #eef4f4;
+  --info: #4a6fa5;
+  --sev-low: #5b8c6e;
+  --sev-moderate: #c9a24b;
+  --sev-high: #c6713f;
+  --sev-critical: #b0443c;
+}
+
+[data-theme="dark"] {
+  --bg: #14181d;
+  --surface: #1c2128;
+  --surface-subtle: #232a33;
+  --border: #2a313a;
+  --text: #e6e9ed;
+  --muted: #9aa5b1;
+  --accent: #4c868c;
+  --accent-hover: #5b989f;
+  --accent-soft: #1f2e31;
+  --info: #6d92c4;
+  --sev-low: #6da080;
+  --sev-moderate: #d4b060;
+  --sev-high: #d48354;
+  --sev-critical: #c85c54;
+}
+
+* {
+  box-sizing: border-box;
+}
+
+html,
+body {
+  background-color: var(--bg);
+  color: var(--text);
+  font-family: "Inter", -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+  -webkit-font-smoothing: antialiased;
+  -moz-osx-font-smoothing: grayscale;
+  -webkit-tap-highlight-color: transparent;
+}
+
+.tabular-nums {
+  font-variant-numeric: tabular-nums;
+}
+
+/* Subtle scrollbar */
+::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+::-webkit-scrollbar-thumb {
+  background: #d0d5dd;
+  border-radius: 9999px;
+}
+[data-theme="dark"] ::-webkit-scrollbar-thumb {
+  background: #36404d;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+  }
+}
+

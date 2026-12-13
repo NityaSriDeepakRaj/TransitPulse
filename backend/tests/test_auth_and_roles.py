@@ -14,6 +14,16 @@ def test_login_roles_and_auth_enforcement(test_ctx) -> None:
     assert client.get("/api/v1/stops").status_code == 401
     assert client.get("/api/v1/admin/overview").status_code == 401
 
+    # Guest endpoint requires no credentials, generates random display name & role 'passenger'
+    r_guest = client.post("/api/v1/auth/guest")
+    assert r_guest.status_code == 200
+    guest_data = r_guest.json()
+    assert guest_data["role"] == "passenger"
+    assert guest_data["display_name"] and "#" in guest_data["display_name"]
+    guest_hdr = {"Authorization": f"Bearer {guest_data['access_token']}"}
+    assert client.get("/api/v1/stops", headers=guest_hdr).status_code == 200
+    assert client.get("/api/v1/admin/overview", headers=guest_hdr).status_code == 403
+
     # Passenger alias ('passenger' -> 'user') and 'user' login succeed anonymously
     r_pax = client.post("/api/v1/auth/login", json={"role": "passenger", "priority_class": "senior"})
     assert r_pax.status_code == 200

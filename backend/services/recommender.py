@@ -2,14 +2,16 @@
 
 from __future__ import annotations
 
+import asyncio
 import uuid
-from abc import ABC, abstractmethod
+from abc import abstractmethod
 from collections import defaultdict
 from datetime import datetime, timedelta
 from typing import Any
 
 from backend.config import Constants
 from backend.db import Database
+from backend.ml.hook_base import CurrentTrendForecastHook, ForecastHook
 from backend.state import DispatchRecommendationRecord, RuntimeState, format_iso_dt, haversine_m
 from backend.ws import WebSocketManager
 
@@ -18,49 +20,41 @@ BULL_TEMPLE_LAT = 12.9427
 BULL_TEMPLE_LON = 77.5678
 
 
-class ForecastHook(ABC):
-    """Interface for short-horizon stop CPI forecasting (Phase 4 plugs in LightGBM here)."""
-
-    name: str = "base"
-
-    @abstractmethod
-    def predict_stop_cpi(
-        self,
-        stop_id: str,
-        current_cpi: float,
-        growth_rate: float,
-        horizon_min: int = 15,
-    ) -> float: ...
-
-
-class CurrentTrendForecastHook(ForecastHook):
-    """Phase 3 default forecast hook: extrapolates current CPI using recent queue growth trend."""
-
-    name = "current_cpi_trend"
-
-    def predict_stop_cpi(
-        self,
-        stop_id: str,
-        current_cpi: float,
-        growth_rate: float,
-        horizon_min: int = 15,
-    ) -> float:
-        # Each +1.0 pax/min sustained growth adds ~10 CPI points over 15 min, clamped to [0, 100]
-        projected = current_cpi + max(0.0, growth_rate) * (horizon_min / 1.5) * 1.0
-        return round(min(100.0, max(0.0, projected)), 2)
-
-
 def _zone_label_for_stops(state: RuntimeState, stop_ids: list[str], route_long_name: str) -> str:
-    """Derive a concise human-readable zone label for grouped recommendations."""
-    for sid in stop_ids:
+    """Derive a concise area/zone label from the top hotspot stops (never an arbitrary terminal stop)."""
+    focus_ids = stop_ids[:3] or stop_ids
+    for sid in focus_ids:
         st = state.stops.get(sid)
         if st is None:
             continue
         if haversine_m(st.stop_lat, st.stop_lon, BULL_TEMPLE_LAT, BULL_TEMPLE_LON) <= 2000.0:
             return "Basavanagudi"
-    wards = [state.stops[s].ward for s in stop_ids if s in state.stops and state.stops[s].ward]
+
+    wards = [state.stops[s].ward for s in focus_ids if s in state.stops and state.stops[s].ward]
     if wards:
-        return wards[0]
+        counts: dict[str, int] = defaultdict(int)
+        for w in wards:
+            counts[w] += 1
+        return max(wards, key=lambda w: (counts[w], w == wards[0]))
+
+    known_areas = (
+        ("Majestic", ("majestic", "kempegowda")),
+        ("Silk Board", ("silk board",)),
+        ("KR Market", ("kr market", "k.r. market")),
+        ("Shivajinagara", ("shivajinagara", "shivajinagar")),
+        ("Banashankari", ("banashankari",)),
+        ("Jayanagara", ("jayanagar",)),
+        ("ITPL / Whitefield", ("itpl", "whitefield")),
+    )
+    for sid in focus_ids:
+        st = state.stops.get(sid)
+        if not st:
+            continue
+        lname = st.stop_name.lower()
+        for area, keys in known_areas:
+            if any(k in lname for k in keys):
+                return area
+
     if "⇔" in route_long_name:
         return route_long_name.split("⇔")[0].strip()
     return route_long_name[:32]
@@ -111,7 +105,11 @@ def generate_grouped_recommendations(
                 route_bus_counts[bus.current_route_id] += 1
 
         target_candidates: list[tuple[float, float, str, str, list[str], int, float]] = []
+        pred_cache: dict[str, float] = {}
+        has_state_hook = hasattr(hook, "predict_stop_with_state")
         for rid, route in state.routes.items():
+            if state.buses and route_bus_counts.get(rid, 0) <= 0:
+                continue
             sids = list(state.route_stop_ids.get(rid, set()))
             if not sids:
                 continue
@@ -120,7 +118,22 @@ def generate_grouped_recommendations(
                 snap = state.latest_crowd.get(sid)
                 if snap is None:
                     continue
-                pred_cpi = hook.predict_stop_cpi(sid, snap.cpi, snap.growth_rate, horizon_min=15)
+                if sid in pred_cache:
+                    pred_cpi = pred_cache[sid]
+                else:
+                    if has_state_hook:
+                        pred_cpi, _ = hook.predict_stop_with_state(
+                            state,
+                            sid,
+                            now_dt=ts,
+                            horizon_min=15,
+                            current_cpi_override=snap.cpi,
+                            growth_rate_override=snap.growth_rate,
+                            include_contrib=False,
+                        )
+                    else:
+                        pred_cpi = hook.predict_stop_cpi(sid, snap.cpi, snap.growth_rate, horizon_min=15)
+                    pred_cache[sid] = pred_cpi
                 if pred_cpi > 0 or snap.waiting > 0:
                     stop_scores.append((pred_cpi, sid, snap.waiting, snap.wait_p95))
 
@@ -128,15 +141,16 @@ def generate_grouped_recommendations(
                 route_pressure[rid] = 0.0
                 continue
 
-            stop_scores.sort(key=lambda x: (-x[0], x[1]))
+            stop_scores.sort(key=lambda x: (-x[0], -x[2], x[1]))
             top_stops = stop_scores[:5]
             avg_top_cpi = sum(x[0] for x in top_stops) / len(top_stops)
             max_cpi = top_stops[0][0]
+            max_stop_waiting = max(x[2] for x in stop_scores)
             route_pressure[rid] = round(avg_top_cpi, 2)
 
             total_waiting = sum(x[2] for x in stop_scores)
             max_wait_p95 = max(x[3] for x in stop_scores)
-            if max_cpi >= min_target_cpi or total_waiting >= 12:
+            if max_cpi >= min_target_cpi or max_stop_waiting >= 18:
                 # Pick dominant pattern for target route
                 pat_id = next(
                     (
@@ -178,6 +192,10 @@ def generate_grouped_recommendations(
 
         if not eligible_donors:
             return []
+
+        active_driver_buses = {
+            a.bus_id for a in state.driver_assignments.values() if a.valid_to is None
+        }
 
         created: list[DispatchRecommendationRecord] = []
         used_buses: set[str] = set()
@@ -221,15 +239,29 @@ def generate_grouped_recommendations(
             if not donors_by_route:
                 continue
 
-            # Pick best donor route (lowest pressure, then shortest deadhead)
-            best_from_rid = min(
-                donors_by_route.keys(),
-                key=lambda fr: (route_pressure.get(fr, 0.0), min(dh for dh, _ in donors_by_route[fr]), fr),
-            )
-            donor_list = sorted(donors_by_route[best_from_rid], key=lambda item: (item[0], item[1].bus_id))
+            # Desired buses N based on waiting demand & CPI pressure (2-4 buses when pressure justifies it)
+            demand_buses = max(1, (total_waiting + 24) // constants.default_bus_capacity + 1)
+            if max_cpi >= 40.0 or total_waiting >= 50:
+                demand_buses = max(demand_buses, 3 if (max_cpi >= 60.0 or total_waiting >= 100) else 2)
+            needed_buses = max(1, min(constants.max_moves_per_interval, demand_buses))
 
-            # Desired buses N based on waiting demand & available slack (capped by max_moves_per_interval & spare)
-            needed_buses = max(1, min(constants.max_moves_per_interval, (total_waiting + 24) // constants.default_bus_capacity + 1))
+            def _donor_rank(fr: str) -> tuple[int, float, int, int, int, str]:
+                avail = min(route_spare_left.get(fr, 0), len(donors_by_route[fr]))
+                can_multi = 0 if (needed_buses == 1 or avail >= min(needed_buses, 2)) else 1
+                has_drv = 0 if any((b.driver_id or b.bus_id in active_driver_buses) for _, b in donors_by_route[fr]) else 1
+                min_dh = min(dh for dh, _ in donors_by_route[fr])
+                return (can_multi, round(route_pressure.get(fr, 0.0), 1), has_drv, -avail, min_dh, fr)
+
+            best_from_rid = min(donors_by_route.keys(), key=_donor_rank)
+            donor_list = sorted(
+                donors_by_route[best_from_rid],
+                key=lambda item: (
+                    0 if (item[1].driver_id or item[1].bus_id in active_driver_buses) else 1,
+                    item[0],
+                    item[1].bus_id,
+                ),
+            )
+
             max_from_donor = min(route_spare_left.get(best_from_rid, 0), len(donor_list), needed_buses)
             if max_from_donor <= 0:
                 continue
@@ -245,6 +277,11 @@ def generate_grouped_recommendations(
             from_route = state.routes.get(best_from_rid)
             from_short = from_route.route_short_name if from_route else best_from_rid
             zone_name = _zone_label_for_stops(state, hot_stop_ids, to_route.route_long_name)
+            hotspot_stop = (
+                state.stops[hot_stop_ids[0]].stop_name
+                if hot_stop_ids and hot_stop_ids[0] in state.stops
+                else zone_name
+            )
 
             # Score components from contracts/metrics.md
             target_cpi_norm = round(min(1.0, max(0.0, max_cpi / 100.0)), 4)
@@ -275,10 +312,25 @@ def generate_grouped_recommendations(
             n_buses = len(chosen_buses)
             bus_word = "bus" if n_buses == 1 else "buses"
             summary_str = f"Move {n_buses} {bus_word} from route {from_short} to {zone_name} ({to_route.route_short_name})"
+            drivers_clause = ""
+            if has_state_hook and hot_stop_ids:
+                hot_snap = state.latest_crowd.get(hot_stop_ids[0])
+                _, drivers = hook.predict_stop_with_state(
+                    state,
+                    hot_stop_ids[0],
+                    now_dt=ts,
+                    horizon_min=15,
+                    current_cpi_override=hot_snap.cpi if hot_snap else None,
+                    growth_rate_override=hot_snap.growth_rate if hot_snap else None,
+                    include_contrib=True,
+                )
+                if drivers:
+                    drivers_clause = f" Top drivers (+15m): {', '.join(drivers)}."
             reason_str = (
-                f"{zone_name} corridor ({to_route.route_short_name}) projected CPI {max_cpi:.1f} with "
+                f"{zone_name} hotspot ({hotspot_stop}, route {to_route.route_short_name}) projected CPI {max_cpi:.1f} with "
                 f"{total_waiting} waiting; donor route {from_short} has low CPI "
                 f"{route_pressure.get(best_from_rid, 0.0):.1f} and {route_spare_left[best_from_rid] + n_buses} spare above min service."
+                f"{drivers_clause}"
             )
 
             constraints_checked = {
@@ -336,7 +388,7 @@ async def run_recommender_cycle(
 ) -> list[DispatchRecommendationRecord]:
     recs = generate_grouped_recommendations(state, forecast_hook=forecast_hook, now_dt=now_dt)
     if recs:
-        db.save_recommendations(recs)
+        await asyncio.to_thread(db.save_recommendations, recs)
         for rec in recs:
             ts_iso = format_iso_dt(rec.created_at)
             await ws.broadcast(

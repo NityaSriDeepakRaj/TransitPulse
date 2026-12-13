@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import uuid
 
 from fastapi import APIRouter, Depends, Request, status
@@ -97,6 +98,7 @@ async def ingest_positions(
     state: RuntimeState = request.app.state.state
     db = request.app.state.db
     ws = request.app.state.ws
+    sample_interval = request.app.state.settings.db_position_sample_interval_sec
 
     db_rows = []
     ws_events = []
@@ -120,24 +122,28 @@ async def ingest_positions(
             bus.onboard_count = item.onboard_count
             bus.ts = dt
 
-            db_rows.append(
-                (
-                    dt,
-                    item.bus_id,
-                    item.route_id,
-                    item.trip_id,
-                    item.lat,
-                    item.lon,
-                    item.speed_kmh,
-                    item.heading_deg,
-                    item.next_stop_id,
-                    item.stop_sequence,
-                    item.onboard_count,
+            # Sample DB bus_positions writes per bus every `db_position_sample_interval_sec`
+            last_db_ts = state.last_db_pos_ts.get(item.bus_id)
+            if last_db_ts is None or (dt - last_db_ts).total_seconds() >= sample_interval:
+                state.last_db_pos_ts[item.bus_id] = dt
+                db_rows.append(
+                    (
+                        dt,
+                        item.bus_id,
+                        item.route_id,
+                        item.trip_id,
+                        item.lat,
+                        item.lon,
+                        item.speed_kmh,
+                        item.heading_deg,
+                        item.next_stop_id,
+                        item.stop_sequence,
+                        item.onboard_count,
+                    )
                 )
-            )
             ws_events.append((item, bus.capacity, format_iso_dt(dt)))
 
-    db.insert_positions(db_rows)
+    await asyncio.to_thread(db.insert_positions, db_rows)
     for item, cap, ts_iso in ws_events:
         ch = {"network:all", f"bus:{item.bus_id}"}
         if item.route_id:
@@ -194,7 +200,7 @@ async def ingest_sensor_counts(
             state.sensor_counts.append(rec)
             records.append(rec)
 
-    db.insert_sensor_counts(records)
+    await asyncio.to_thread(db.insert_sensor_counts, records)
     for rec in records:
         ts_iso = format_iso_dt(rec.ts)
         await ws.broadcast(
@@ -246,7 +252,7 @@ async def ingest_tickets(
             state.tickets.append(rec)
             records.append(rec)
 
-    db.insert_tickets(records)
+    await asyncio.to_thread(db.insert_tickets, records)
     await run_reconciliation_cycle(state, db, ws)
     return IngestAck(accepted=len(records))
 
@@ -297,28 +303,44 @@ async def ingest_queue_requests(
                     served_by_bus_id=item.served_by_bus_id,
                 )
                 state.queue_requests[rid] = rec
+            state.record_stop_arrival(item.stop_id, rid, created_dt)
             records.append(rec)
 
-    db.upsert_queue_requests(records)
-    for rec in records:
-        await ws.broadcast(
-            "queue.request.updated",
-            {
-                "request_id": rec.request_id,
-                "passenger_id": rec.passenger_id,
-                "stop_id": rec.stop_id,
-                "route_id": rec.route_id,
-                "destination_stop_id": rec.destination_stop_id,
-                "priority_class": rec.priority_class,
-                "status": rec.status,
-                "bypass_count": rec.bypass_count,
-                "priority_score": state.priority_score(rec),
-                "created_at": format_iso_dt(rec.created_at),
-                "served_at": format_iso_dt(rec.served_at) if rec.served_at else None,
-                "served_by_bus_id": rec.served_by_bus_id,
-            },
-            channels={f"request:{rec.request_id}", f"stop:{rec.stop_id}"},
-        )
+    await asyncio.to_thread(db.upsert_queue_requests, records)
+    if ws.connections:
+        subscribed = {ch for conn in ws.connections for ch in conn.channels}
+        ranks_by_stop: dict[str, dict[str, tuple[float, int]]] = {}
+        now_dt = state.now()
+        for rec in records:
+            target_channels = {f"request:{rec.request_id}", f"stop:{rec.stop_id}"}
+            if not (subscribed & target_channels):
+                continue
+            if rec.stop_id not in ranks_by_stop:
+                ranks_by_stop[rec.stop_id] = state.compute_queue_ranks(rec.stop_id, at_time=now_dt)
+            score, rank = ranks_by_stop[rec.stop_id].get(
+                rec.request_id, (state.priority_score(rec, now_dt), None)
+            )
+            wait_sec = round(max(0.0, (now_dt - rec.created_at).total_seconds()), 1)
+            await ws.broadcast(
+                "queue.request.updated",
+                {
+                    "request_id": rec.request_id,
+                    "passenger_id": rec.passenger_id,
+                    "stop_id": rec.stop_id,
+                    "route_id": rec.route_id,
+                    "destination_stop_id": rec.destination_stop_id,
+                    "priority_class": rec.priority_class,
+                    "status": rec.status,
+                    "bypass_count": rec.bypass_count,
+                    "priority_score": score,
+                    "queue_rank": rank if rec.status in {"waiting", "bypassed"} else None,
+                    "wait_sec": wait_sec,
+                    "created_at": format_iso_dt(rec.created_at),
+                    "served_at": format_iso_dt(rec.served_at) if rec.served_at else None,
+                    "served_by_bus_id": rec.served_by_bus_id,
+                },
+                channels=target_channels,
+            )
     return IngestAck(accepted=len(records))
 
 

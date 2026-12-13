@@ -3,12 +3,14 @@
 from __future__ import annotations
 
 import json
+import os
 import threading
 import uuid
 from abc import ABC, abstractmethod
 from pathlib import Path
 from typing import Any
 
+from dotenv import load_dotenv
 import httpx
 import psycopg
 from psycopg.types.json import Jsonb
@@ -521,17 +523,20 @@ class ApiSink(EventSink):
         self,
         api_base_url: str = "http://127.0.0.1:8000/api/v1",
         username: str = "simulator",
-        password: str = "sim123",
-        batch_size: int = 50,
-        timeout: float = 5.0,
+        password: str | None = None,
+        batch_size: int = 100,
+        timeout: float = 15.0,
         client: httpx.Client | None = None,
     ) -> None:
+        env_path = Path(__file__).resolve().parent.parent / ".env"
+        if env_path.exists():
+            load_dotenv(env_path, override=False)
         self.api_base_url = api_base_url.rstrip("/")
         self.username = username
-        self.password = password
+        self.password = password if password is not None else os.environ.get("DEMO_SIMULATOR_PASSWORD", "").strip()
         self.batch_size = batch_size
         self._owns_client = client is None
-        self._client = client or httpx.Client(timeout=timeout)
+        self._client = client or httpx.Client(timeout=timeout, trust_env=False)
         self._token: str | None = None
         self._lock = threading.Lock()
 

@@ -15,7 +15,7 @@ from dotenv import load_dotenv
 from simulator.config import DEFAULT_CONFIG_PATH, ROOT_DIR, load_config
 from simulator.engine import SimulationEngine
 from simulator.network import TransitNetwork
-from simulator.policies import FixedSchedulePolicy, GreedyPolicy, Policy
+from simulator.policies import FixedSchedulePolicy, GreedyPolicy, Policy, TransitPulsePolicy
 from simulator.scenarios import ScenarioSpec, load_scenario, log_test_access
 from simulator.sinks import ApiSink, DbSink, EventSink, JsonlSink, NullSink
 
@@ -147,7 +147,7 @@ def main() -> int:
     parser.add_argument("--demand-scale", type=float, default=1.0, help="Sensitivity multiplier for base_rate (e.g. 0.5, 1.0, 1.5).")
     parser.add_argument("--base-rate", type=float, default=None, help="Override demand.base_rate before demand-scale.")
     parser.add_argument("--boarding-order", choices=["fifo", "priority"], default=None)
-    parser.add_argument("--policy", choices=["fixed", "greedy"], default="fixed", help="Bus reassignment policy.")
+    parser.add_argument("--policy", choices=["fixed", "greedy", "transitpulse"], default="fixed", help="Bus reassignment policy.")
     parser.add_argument("--service-date", default="2026-12-12")
     parser.add_argument("--report", action="store_true", help="Write simulator/out/<run>_report.json and print breakdown.")
     parser.add_argument("--evaluation", action="store_true", help="Required to run scenarios with split: test.")
@@ -174,7 +174,12 @@ def main() -> int:
         boarding_order=args.boarding_order if args.boarding_order is not None else cfg.boarding_order,
     )
 
-    active_policy: Policy = GreedyPolicy() if args.policy == "greedy" else FixedSchedulePolicy()
+    if args.policy == "greedy":
+        active_policy: Policy = GreedyPolicy()
+    elif args.policy == "transitpulse":
+        active_policy = TransitPulsePolicy()
+    else:
+        active_policy = FixedSchedulePolicy()
     run_stem = scenario.name if scenario is not None else "weekday_sim"
     if args.policy != "fixed":
         run_stem = f"{run_stem}_{args.policy}"

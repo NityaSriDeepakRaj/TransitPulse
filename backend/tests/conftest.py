@@ -90,7 +90,21 @@ def build_test_state() -> RuntimeState:
         for a, b in zip(sids, sids[1:]):
             state.edges[rid].append(EdgeRecord(rid, a, b, 1200.0))
 
-    seed_in_memory_demo(state)
+    seed_in_memory_demo(state, settings=Settings(
+        database_url="",
+        jwt_secret="test-secret-key-minimum-32-bytes-long",
+        jwt_exp_minutes=60,
+        cors_origins=["*"],
+        simulator_url="http://127.0.0.1:8100",
+        cpi_interval_sec=10,
+        db_snapshot_interval_sec=30,
+        db_snapshot_cpi_threshold=15.0,
+        db_position_sample_interval_sec=30,
+        demo_admin_password="admin123",
+        demo_driver_password="driver123",
+        demo_simulator_password="sim123",
+        constants=constants,
+    ))
     # Replace seeded buses with predictable test fleet (3 buses on R_DONOR so 2 are spare, 1 on each target)
     now_dt = datetime(2026, 12, 12, 12, 0, 0, tzinfo=timezone.utc)
     state.current_clock = now_dt
@@ -144,6 +158,12 @@ def test_ctx():
         cors_origins=["*"],
         simulator_url="http://127.0.0.1:8100",
         cpi_interval_sec=10,
+        db_snapshot_interval_sec=30,
+        db_snapshot_cpi_threshold=15.0,
+        db_position_sample_interval_sec=30,
+        demo_admin_password="admin123",
+        demo_driver_password="driver123",
+        demo_simulator_password="sim123",
         constants=constants,
     )
     state = build_test_state()

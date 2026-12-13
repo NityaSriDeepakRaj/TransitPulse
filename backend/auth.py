@@ -1,10 +1,11 @@
-"""JWT authentication, password hashing, and role-based access control."""
+"""JWT authentication, password hashing, guest tokens, and role-based access control."""
 
 from __future__ import annotations
 
 import hashlib
 import hmac
 import os
+import secrets
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from typing import Iterable
@@ -17,16 +18,54 @@ from backend.models import Role
 
 _BEARER = HTTPBearer(auto_error=False)
 
-DEMO_ACCOUNTS: list[tuple[str, str, str, str, str]] = [
-    # (id, role, display_name, username, plain_password)
-    ("admin-01", "admin", "BMTC Control Admin", "admin", "admin123"),
-    ("sim-01", "simulator", "TransitPulse Simulator", "simulator", "sim123"),
-    ("drv-01", "driver", "Driver 1 (500-D)", "driver1", "driver123"),
-    ("drv-02", "driver", "Driver 2 (401-K)", "driver2", "driver123"),
-    ("drv-03", "driver", "Driver 3 (143)", "driver3", "driver123"),
-    ("drv-04", "driver", "Driver 4 (215)", "driver4", "driver123"),
-    ("drv-05", "driver", "Driver 5 (12)", "driver5", "driver123"),
-]
+_GUEST_ADJECTIVES = (
+    "Swift",
+    "Calm",
+    "Bright",
+    "Steady",
+    "Kind",
+    "Nimble",
+    "Green",
+    "Morning",
+)
+_GUEST_NOUNS = (
+    "Rider",
+    "Commuter",
+    "Traveler",
+    "Passenger",
+    "Wayfarer",
+)
+
+
+def generate_guest_display_name() -> str:
+    adj = secrets.choice(_GUEST_ADJECTIVES)
+    noun = secrets.choice(_GUEST_NOUNS)
+    tag = secrets.randbelow(9000) + 1000
+    return f"{adj} {noun} #{tag}"
+
+
+def build_demo_accounts(
+    admin_password: str,
+    driver_password: str,
+    simulator_password: str,
+) -> list[tuple[str, str, str, str, str]]:
+    """Return configured demo accounts using secrets provided via .env/Settings."""
+    accounts: list[tuple[str, str, str, str, str]] = []
+    if admin_password:
+        accounts.append(("admin-01", "admin", "BMTC Control Admin", "admin", admin_password))
+    if simulator_password:
+        accounts.append(("sim-01", "simulator", "TransitPulse Simulator", "simulator", simulator_password))
+    if driver_password:
+        accounts.extend(
+            [
+                ("drv-01", "driver", "Driver 1 (500-D)", "driver1", driver_password),
+                ("drv-02", "driver", "Driver 2 (401-K)", "driver2", driver_password),
+                ("drv-03", "driver", "Driver 3 (143)", "driver3", driver_password),
+                ("drv-04", "driver", "Driver 4 (215)", "driver4", driver_password),
+                ("drv-05", "driver", "Driver 5 (12)", "driver5", driver_password),
+            ]
+        )
+    return accounts
 
 
 def hash_password(password: str, salt: str | None = None) -> str:
@@ -53,6 +92,14 @@ def normalize_role(role: str) -> Role:
     if r in {"user", "driver", "admin", "simulator"}:
         return r  # type: ignore[return-value]
     raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=f"Invalid role: {role!r}")
+
+
+def _expand_roles(roles: Iterable[Role]) -> set[Role]:
+    expanded = set(roles)
+    if "user" in expanded or "passenger" in expanded:
+        expanded.add("user")
+        expanded.add("passenger")
+    return expanded
 
 
 @dataclass(frozen=True)
@@ -93,7 +140,7 @@ def decode_access_token(token: str, secret: str) -> AuthPrincipal:
 
     role = data.get("role")
     sub = data.get("sub")
-    if role not in {"user", "driver", "admin", "simulator"} or not sub:
+    if role not in {"user", "passenger", "driver", "admin", "simulator"} or not sub:
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="Malformed token claims",
@@ -121,7 +168,7 @@ def get_current_principal(
 
 
 def require_roles(*allowed_roles: Role):
-    allowed: set[Role] = set(allowed_roles)
+    allowed = _expand_roles(allowed_roles)
 
     def _dependency(principal: AuthPrincipal = Depends(get_current_principal)) -> AuthPrincipal:
         if principal.role not in allowed:
@@ -147,6 +194,6 @@ def extract_ws_principal(websocket: WebSocket, allowed_roles: Iterable[Role]) ->
         principal = decode_access_token(token, settings.jwt_secret)
     except HTTPException:
         return None
-    if principal.role not in set(allowed_roles):
+    if principal.role not in _expand_roles(allowed_roles):
         return None
     return principal

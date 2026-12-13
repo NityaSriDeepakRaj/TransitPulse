@@ -43,7 +43,7 @@ class WebSocketManager:
         self.connections: list[WsConnection] = []
 
     def is_channel_allowed(self, conn: WsConnection, channel: str) -> bool:
-        role = conn.principal.role
+        role = "user" if conn.principal.role == "passenger" else conn.principal.role
         if role == "admin":
             return True
         if channel.startswith("stop:") or channel.startswith("route:"):

@@ -12,6 +12,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from backend.auth import extract_ws_principal
 from backend.config import Settings, load_settings
 from backend.db import Database, seed_in_memory_demo
+from backend.ml.forecaster import LightGBMForecastHook
 from backend.routers import admin, auth, driver, ingest, network, user
 from backend.services.cpi import run_cpi_update_cycle
 from backend.services.recommender import CurrentTrendForecastHook, ForecastHook, run_recommender_cycle
@@ -32,7 +33,13 @@ async def _periodic_loop(app: FastAPI) -> None:
             db: Database = app.state.db
             ws: WebSocketManager = app.state.ws
             hook: ForecastHook = app.state.forecast_hook
-            await run_cpi_update_cycle(state, db, ws)
+            await run_cpi_update_cycle(
+                state,
+                db,
+                ws,
+                db_interval_sec=app.state.settings.db_snapshot_interval_sec,
+                db_cpi_threshold=app.state.settings.db_snapshot_cpi_threshold,
+            )
             await run_reconciliation_cycle(state, db, ws)
             await run_recommender_cycle(state, db, ws, forecast_hook=hook)
         except asyncio.CancelledError:
@@ -55,7 +62,7 @@ def create_app(
     runtime_state = state if state is not None else RuntimeState(cfg.constants)
     simulator_client = sim_client if sim_client is not None else HttpSimulatorClient(cfg.simulator_url)
     ws_manager = WebSocketManager()
-    hook = forecast_hook or CurrentTrendForecastHook()
+    hook = forecast_hook or LightGBMForecastHook()
 
     @asynccontextmanager
     async def lifespan(app_inst: FastAPI):
@@ -64,14 +71,14 @@ def create_app(
         loaded_from_db = False
         if database.pool is not None:
             try:
-                loaded_from_db = database.load_static_into_state(runtime_state)
+                loaded_from_db = database.load_static_into_state(runtime_state, settings=cfg)
             except Exception:
                 logger.exception("Failed loading static tables from DB; falling back to CSV")
         if not loaded_from_db and load_csv_if_no_db and not runtime_state.stops:
             runtime_state.load_static_from_csv()
-            seed_in_memory_demo(runtime_state)
+            seed_in_memory_demo(runtime_state, settings=cfg)
         elif not runtime_state.accounts_by_username:
-            seed_in_memory_demo(runtime_state)
+            seed_in_memory_demo(runtime_state, settings=cfg)
 
         bg_task: asyncio.Task | None = None
         if enable_background_tasks:

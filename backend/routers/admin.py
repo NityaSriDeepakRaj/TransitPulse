@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import uuid
 from datetime import timedelta
 
@@ -9,6 +10,7 @@ import numpy as np
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, status
 
 from backend.auth import AuthPrincipal, require_roles
+from backend.ml.forecaster import build_forecast_response
 from backend.models import (
     AdminDecisionOut,
     AdminDecisionRequest,
@@ -24,11 +26,17 @@ from backend.models import (
     DispatchRecommendationOut,
     DispatchStatus,
     DriverAssignment,
+    AdminFlowsResponseOut,
+    ForecastResponseOut,
     ManualDispatchRequest,
+    PreviewImpactResponseOut,
     WardSummaryOut,
 )
 from backend.services.cpi import compute_gini
+from backend.services.flows import compute_zone_flows
+from backend.services.preview import generate_recommendation_preview
 from backend.services.recommender import generate_grouped_recommendations
+from backend.services.sim_client import SimulatorPreviewTimeoutError, SimulatorPreviewUnavailableError
 from backend.state import AdminDecisionRecord, DispatchRecommendationRecord, RuntimeState, format_iso_dt
 
 router = APIRouter(prefix="/admin", tags=["Admin"])
@@ -94,7 +102,20 @@ async def _apply_bus_reassignments(
     await sim_client.apply_actions(sim_actions)
 
     rotated_assignments: list[DriverAssignment] = []
+    pending_rotations: list[tuple[str, str, str | None]] = []
     with state.lock:
+        # Track drivers already assigned to recently reassigned buses so we can attach a demo driver to simulator buses if needed
+        busy_drivers = {
+            a.driver_id
+            for a in state.driver_assignments.values()
+            if a.valid_to is None and (a.bus_id in state.buses and state.buses[a.bus_id].status == "reassigned")
+        }
+        demo_driver_pool = [
+            acc.id
+            for acc in sorted(state.accounts_by_id.values(), key=lambda x: x.id)
+            if acc.role == "driver" and acc.is_active
+        ]
+
         for bid in bus_ids:
             bus = state.buses.get(bid)
             if bus is not None:
@@ -106,36 +127,41 @@ async def _apply_bus_reassignments(
             active_for_bus = [
                 a for a in state.driver_assignments.values() if a.bus_id == bid and a.valid_to is None
             ]
-            if not active_for_bus and bus is not None and bus.driver_id:
-                new_asgn = db.rotate_driver_assignment(bus.driver_id, bid, to_route_id, None, now_dt)
-                state.driver_assignments[new_asgn.assignment_id] = new_asgn
-                rotated_assignments.append(
-                    DriverAssignment(
-                        assignment_id=new_asgn.assignment_id,
-                        driver_id=new_asgn.driver_id,
-                        bus_id=new_asgn.bus_id,
-                        route_id=new_asgn.route_id,
-                        trip_id=new_asgn.trip_id,
-                        valid_from=now_iso,
-                        valid_to=None,
-                    )
-                )
-            else:
+            if active_for_bus:
                 for old in active_for_bus:
                     old.valid_to = now_dt
-                    new_asgn = db.rotate_driver_assignment(old.driver_id, bid, to_route_id, None, now_dt)
-                    state.driver_assignments[new_asgn.assignment_id] = new_asgn
-                    rotated_assignments.append(
-                        DriverAssignment(
-                            assignment_id=new_asgn.assignment_id,
-                            driver_id=new_asgn.driver_id,
-                            bus_id=new_asgn.bus_id,
-                            route_id=new_asgn.route_id,
-                            trip_id=new_asgn.trip_id,
-                            valid_from=now_iso,
-                            valid_to=None,
-                        )
-                    )
+                    pending_rotations.append((old.driver_id, bid, None))
+            elif bus is not None and bus.driver_id:
+                pending_rotations.append((bus.driver_id, bid, None))
+            elif demo_driver_pool:
+                # Simulator bus without pre-bound demo driver: attach an available demo driver so Driver App receives live dispatch
+                chosen_drv = next((d for d in demo_driver_pool if d not in busy_drivers), None)
+                if chosen_drv is not None:
+                    busy_drivers.add(chosen_drv)
+                    for old in state.driver_assignments.values():
+                        if old.driver_id == chosen_drv and old.valid_to is None:
+                            old.valid_to = now_dt
+                    if bus is not None:
+                        bus.driver_id = chosen_drv
+                    pending_rotations.append((chosen_drv, bid, None))
+
+    for drv_id, bid, trip_id in pending_rotations:
+        new_asgn = await asyncio.to_thread(
+            db.rotate_driver_assignment, drv_id, bid, to_route_id, trip_id, now_dt
+        )
+        with state.lock:
+            state.driver_assignments[new_asgn.assignment_id] = new_asgn
+        rotated_assignments.append(
+            DriverAssignment(
+                assignment_id=new_asgn.assignment_id,
+                driver_id=new_asgn.driver_id,
+                bus_id=new_asgn.bus_id,
+                route_id=new_asgn.route_id,
+                trip_id=new_asgn.trip_id,
+                valid_from=now_iso,
+                valid_to=None,
+            )
+        )
 
     for asgn in rotated_assignments:
         await ws.broadcast(
@@ -272,7 +298,7 @@ def list_dispatches(
     state: RuntimeState = request.app.state.state
     db = request.app.state.db
     if refresh:
-        recs = generate_grouped_recommendations(state)
+        recs = generate_grouped_recommendations(state, forecast_hook=request.app.state.forecast_hook)
         if recs:
             db.save_recommendations(recs)
 
@@ -331,8 +357,8 @@ async def decide_dispatch(
         from_route_id = rec.from_route_id
         to_pattern_id = rec.to_pattern_id
 
-    db.update_recommendation_status(recommendation_id, rec.status)
-    db.insert_admin_decision(dec)
+    await asyncio.to_thread(db.update_recommendation_status, recommendation_id, rec.status)
+    await asyncio.to_thread(db.insert_admin_decision, dec)
 
     if body.action in {"approve", "override"}:
         await _apply_bus_reassignments(
@@ -372,6 +398,34 @@ async def decide_dispatch(
         override_payload=dec.override_payload,
         decided_at=now_iso,
     )
+
+
+@router.post("/recommendations/{recommendation_id}/preview", response_model=PreviewImpactResponseOut)
+async def preview_recommendation_impact(
+    recommendation_id: str,
+    request: Request,
+    allow_fallback: bool = Query(default=True),
+    force_refresh: bool = Query(default=False),
+    _principal: AuthPrincipal = Depends(require_roles("admin")),
+) -> PreviewImpactResponseOut:
+    """Preview 30-min digital twin counterfactual impact (no action vs with move), cached per recommendation."""
+    try:
+        res = await generate_recommendation_preview(
+            state=request.app.state.state,
+            sim_client=request.app.state.sim_client,
+            forecast_hook=request.app.state.forecast_hook,
+            recommendation_id=recommendation_id,
+            allow_fallback=allow_fallback,
+            force_refresh=force_refresh,
+            timeout_sec=20.0,
+        )
+    except KeyError:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Recommendation not found")
+    except SimulatorPreviewTimeoutError as exc:
+        raise HTTPException(status_code=status.HTTP_504_GATEWAY_TIMEOUT, detail=str(exc))
+    except SimulatorPreviewUnavailableError as exc:
+        raise HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail=str(exc))
+    return PreviewImpactResponseOut(**res)
 
 
 @router.post("/dispatches/manual", response_model=AdminDecisionOut, status_code=status.HTTP_201_CREATED)
@@ -558,6 +612,44 @@ async def resolve_anomaly(
     return out
 
 
+@router.get("/forecasts", response_model=ForecastResponseOut)
+def get_admin_forecasts(
+    request: Request,
+    stop_id: str | None = None,
+    zone_id: str | None = None,
+    stop_ids: str | None = None,
+    window_minutes: int = Query(default=30, ge=5, le=180),
+    _principal: AuthPrincipal = Depends(require_roles("admin")),
+) -> ForecastResponseOut:
+    state: RuntimeState = request.app.state.state
+    hook = request.app.state.forecast_hook
+    parsed_stop_ids = [s.strip() for s in stop_ids.split(",") if s.strip()] if stop_ids else None
+    try:
+        payload = build_forecast_response(
+            state=state,
+            hook=hook,
+            stop_id=stop_id,
+            zone_id=zone_id,
+            stop_ids=parsed_stop_ids,
+            window_minutes=window_minutes,
+        )
+    except KeyError:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=f"Stop {stop_id} not found")
+    return ForecastResponseOut(**payload)
+
+
+@router.get("/flows", response_model=AdminFlowsResponseOut)
+def get_admin_flows(
+    request: Request,
+    window_min: int = Query(default=30, ge=5, le=240),
+    _principal: AuthPrincipal = Depends(require_roles("admin")),
+) -> AdminFlowsResponseOut:
+    state: RuntimeState = request.app.state.state
+    db = request.app.state.db
+    payload = compute_zone_flows(state=state, db=db, window_min=window_min)
+    return AdminFlowsResponseOut(**payload)
+
+
 # ---------------------------------------------------------------------------
 # DEMO CONTROLS (ADMIN ONLY)
 # ---------------------------------------------------------------------------
@@ -612,5 +704,5 @@ async def demo_reset(
 ) -> DemoStatusResponse:
     data = await request.app.state.sim_client.stop()
     request.app.state.state.clear_runtime()
-    request.app.state.db.reset_runtime_tables()
+    await asyncio.to_thread(request.app.state.db.reset_runtime_tables)
     return DemoStatusResponse(**data)

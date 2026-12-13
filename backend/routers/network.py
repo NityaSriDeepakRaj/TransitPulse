@@ -5,11 +5,13 @@ from __future__ import annotations
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, status
 
 from backend.auth import AuthPrincipal, require_roles
+from backend.ml.forecaster import build_forecast_response
 from backend.models import (
     BusLiveStateOut,
     BusStatus,
     CrowdSnapshotOut,
     EdgeOut,
+    ForecastResponseOut,
     RouteDetailOut,
     RouteOut,
     RoutePatternOut,
@@ -213,6 +215,27 @@ def get_stop_crowd(
         "current": _snap_to_model(latest),
         "history": [_snap_to_model(h) for h in hist[-window_minutes:]],
     }
+
+
+@router.get("/stops/{stop_id}/forecast", response_model=ForecastResponseOut)
+def get_stop_forecast(
+    stop_id: str,
+    request: Request,
+    window_minutes: int = Query(default=30, ge=5, le=180),
+    _principal: AuthPrincipal = Depends(require_roles("user", "driver", "admin")),
+) -> ForecastResponseOut:
+    state: RuntimeState = request.app.state.state
+    hook = request.app.state.forecast_hook
+    try:
+        payload = build_forecast_response(
+            state=state,
+            hook=hook,
+            stop_id=stop_id,
+            window_minutes=window_minutes,
+        )
+    except KeyError:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=f"Stop {stop_id} not found")
+    return ForecastResponseOut(**payload)
 
 
 @router.get("/buses")

@@ -28,7 +28,7 @@ Run all commands from the repository root (`C:\TransitPulse`).
 
 ### 1. Environment & Database (`db/`)
 
-Ensure `.env` exists at the repository root with `DATABASE_URL=postgresql://...?sslmode=require` (never commit `.env`).
+Copy `.env.example` to `.env` and fill in `DATABASE_URL`, `JWT_SECRET`, and demo passwords (never commit `.env`).
 
 ```powershell
 # Setup db/.venv (Python 3.11)
@@ -71,4 +71,7 @@ simulator\.venv\Scripts\python.exe -m simulator.run --scenario simulator\scenari
 
 # Run fast simulator tests (excludes 5 slow full-day tests)
 simulator\.venv\Scripts\pytest.exe simulator\tests -m "not slow" -v
+
+# Run end-to-end smoke test (launches backend 8000 + simulator 8100 + Neon DB)
+backend\.venv\Scripts\python.exe scripts\smoke_e2e.py
 ```

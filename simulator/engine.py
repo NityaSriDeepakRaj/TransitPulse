@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import time
 import uuid
-from collections import defaultdict
+from collections import defaultdict, deque
 from dataclasses import dataclass
 from typing import Any
 
@@ -46,14 +46,23 @@ class _TripAssignment:
 
 def _wait_stats(values: list[float]) -> dict[str, float | int]:
     if not values:
-        return {"count": 0, "mean_sec": 0.0, "p50_sec": 0.0, "p95_sec": 0.0, "max_sec": 0.0}
-    arr = np.asarray(values, dtype=np.float64)
+        return {"count": 0, "mean_sec": 0.0, "p50_sec": 0.0, "p95_sec": 0.0, "max_sec": 0.0, "gini": 0.0}
+    arr = np.sort(np.asarray(values, dtype=np.float64))
+    n = int(arr.size)
+    total = float(np.sum(arr))
+    if n <= 1 or total <= 0.0:
+        gini = 0.0
+    else:
+        idx = np.arange(1, n + 1, dtype=np.float64)
+        gini = float(np.sum((2.0 * idx - n - 1.0) * arr) / (n * total))
+        gini = max(0.0, min(0.999999, gini))
     return {
-        "count": int(arr.size),
+        "count": n,
         "mean_sec": round(float(np.mean(arr)), 2),
         "p50_sec": round(float(np.percentile(arr, 50)), 2),
         "p95_sec": round(float(np.percentile(arr, 95)), 2),
-        "max_sec": round(float(np.max(arr)), 2),
+        "max_sec": round(float(arr[-1]), 2),
+        "gini": round(gini, 4),
     }
 
 
@@ -365,15 +374,20 @@ class SimulationEngine:
         scenario: ScenarioSpec | None = None,
         policy: Policy | None = None,
         control: Any | None = None,
+        fork_state: dict[str, Any] | None = None,
+        forced_actions: list[ReassignAction] | None = None,
+        sample_stops: set[str] | None = None,
+        sample_interval_sec: int = 120,
     ) -> SimulationSummary:
-        """Execute full simulation over [config.start_sec, config.end_sec)."""
+        """Execute full simulation over [config.start_sec, config.end_sec) or a 30-min fork."""
         cfg = self.config
         start_sec = cfg.start_sec
-        end_sec = cfg.end_sec
+        end_sec = int(fork_state["end_sec"]) if fork_state is not None else cfg.end_sec
         tick_sec = cfg.tick_sec
         active_policy = policy if policy is not None else FixedSchedulePolicy()
 
         assignments, cancelled_trips = assign_buses_to_trips(self.network, cfg, scenario=scenario)
+        base_assignment_count = len(assignments)
         pattern_templates, pattern_obs_map = self._build_pattern_templates(assignments)
 
         # Precompute last departure time per (origin_stop_id, dest_stop_id) across surviving trips
@@ -419,7 +433,11 @@ class SimulationEngine:
         reassignment_actions_log: list[dict] = []
         recent_sensor_buffer: list[SensorCountEvent] = []
 
-        trip_ticket_anoms, trip_sensor_faults = self._plan_anomalies(assignments, start_sec, end_sec)
+        trip_ticket_anoms: dict[int, dict] = {}
+        trip_sensor_faults: dict[int, tuple[str, int, int]] = {}
+        if fork_state is None:
+            trip_ticket_anoms, trip_sensor_faults = self._plan_anomalies(assignments, start_sec, end_sec)
+
         # Precompute zone_surge stop sets from scenario
         zone_stop_sets: list[tuple[str, set[str], float, int, int]] = []
         if scenario is not None:
@@ -456,6 +474,60 @@ class SimulationEngine:
         bypassed_ids: set[str] = set()
         trips_started: set[int] = set()
 
+        # Restore forked live state if running a twin preview branch
+        start_tick_idx = 0
+        if fork_state is not None:
+            self.rng.bit_generator.state = fork_state["rng_state"]
+            self.anom_rng.bit_generator.state = fork_state["anom_rng_state"]
+            self.sensor_rng.bit_generator.state = fork_state["sensor_rng_state"]
+            self.demand._seq_counter = int(fork_state["seq_counter"])
+            cancelled_by_reassign.update(fork_state.get("cancelled_by_reassign", ()))
+            bus_active_trip.update(fork_state["bus_active_trip"])
+            bus_current_route.update(fork_state["bus_current_route"])
+            bus_deadhead_until.update(fork_state["bus_deadhead_until"])
+            bus_cooldown_until.update(fork_state["bus_cooldown_until"])
+            bus_pos_ll.update(fork_state["bus_pos_ll"])
+            if fork_state.get("zone_stop_sets") is not None:
+                zone_stop_sets = [(zn, set(zs), float(m), int(s), int(e)) for zn, zs, m, s, e in fork_state["zone_stop_sets"]]
+
+            for extra_trip, extra_bid in fork_state.get("extra_assignments", ()):
+                new_idx = len(assignments)
+                assignments.append(_TripAssignment(trip=extra_trip, bus_id=extra_bid))
+                reassigned_trip_indices.add(new_idx)
+                route_trip_indices[extra_trip.route_id].append(new_idx)
+                if extra_trip.end_sec >= start_sec and extra_trip.start_sec < end_sec:
+                    s_tk = max(0, (extra_trip.start_sec - start_sec) // tick_sec)
+                    if s_tk < n_ticks:
+                        tick_starts[s_tk].append(new_idx)
+                    e_tk = min(n_ticks - 1, max(0, (extra_trip.end_sec - start_sec) // tick_sec))
+                    tick_ends[e_tk].append(new_idx)
+                    for s_i, st_k in enumerate(extra_trip.stop_times):
+                        if start_sec <= st_k.arrival_sec < end_sec:
+                            tk = (st_k.arrival_sec - start_sec) // tick_sec
+                            tick_events[tk].append((st_k.arrival_sec, new_idx, s_i))
+
+            from dataclasses import replace as _dc_replace
+
+            for ti, b_state in fork_state["active_trips"].items():
+                active_trips[ti] = BusState(
+                    bus_id=b_state.bus_id,
+                    route_id=b_state.route_id,
+                    trip_id=b_state.trip_id,
+                    pattern_id=b_state.pattern_id,
+                    capacity=b_state.capacity,
+                    status=b_state.status,
+                    last_pos_emit_sec=b_state.last_pos_emit_sec,
+                    max_load_seen=b_state.max_load_seen,
+                    onboard=[_dc_replace(r) for r in b_state.onboard],
+                )
+            for sid, q_list in fork_state["stop_queues"].items():
+                copied_q = [_dc_replace(r) for r in q_list]
+                stop_queues[sid] = copied_q
+                if copied_q:
+                    stop_min_abandon[sid] = min(r.abandon_at_sec for r in copied_q)
+
+            start_tick_idx = max(0, (int(fork_state["t0"]) - start_sec) // tick_sec)
+
         # Report accumulators (hours mapped to 0..23)
         hourly_arrivals: dict[int, int] = defaultdict(int)
         hourly_no_service_skipped: dict[int, int] = defaultdict(int)
@@ -468,8 +540,10 @@ class SimulationEngine:
         wait_by_hour: dict[int, list[float]] = defaultdict(list)
         wait_by_priority: dict[str, list[float]] = defaultdict(list)
 
-        # Per-stop report accumulators
+        # Per-stop report accumulators & observable recent-arrival timestamps for ML policy features
         stop_arrivals: dict[str, int] = defaultdict(int)
+        stop_arrival_times_hist: dict[str, deque[float]] = defaultdict(lambda: deque(maxlen=1500))
+        track_policy_arrivals = type(active_policy) is not FixedSchedulePolicy
         stop_boarded: dict[str, int] = defaultdict(int)
         stop_abandoned: dict[str, int] = defaultdict(int)
         stop_bypass_events: dict[str, int] = defaultdict(int)
@@ -506,7 +580,14 @@ class SimulationEngine:
             stop_queues[sid] = kept
             stop_min_abandon[sid] = next_min
 
-        def can_reassign_bus(bid: str, t_now: int, busy_end: int) -> tuple[bool, list[int]]:
+        import bisect
+
+        def can_reassign_bus(
+            bid: str,
+            t_now: int,
+            busy_end: int,
+            precomputed_route_data: dict[str, tuple[list[int], list[int], list[int | None], list[int]]] | None = None,
+        ) -> tuple[bool, list[int]]:
             """Check bus idle/cooldown and verify from_route keeps >=min_buses and <=max_headway."""
             if bus_active_trip.get(bid) is not None:
                 return False, []
@@ -522,12 +603,37 @@ class SimulationEngine:
                 return True, []
 
             ov_set = set(overlapping)
-            remaining_route_trips = [
-                ti
-                for ti in route_trip_indices[home_rid]
-                if ti not in cancelled_by_reassign and ti not in ov_set
-            ]
-            # Minimum active/scheduled service in [t_now, busy_end]
+            if precomputed_route_data is not None:
+                r_starts, r_ends, r_dirs, r_tis = precomputed_route_data[home_rid]
+                # Count trips overlapping [t_now, busy_end] excluding ov_set
+                hi_idx = bisect.bisect_right(r_starts, busy_end)
+                in_win = 0
+                for k in range(hi_idx):
+                    if r_ends[k] >= t_now and r_tis[k] not in ov_set:
+                        in_win += 1
+                if in_win < cfg.min_buses_per_route:
+                    return False, []
+                for ci in overlapping:
+                    c_trip = assignments[ci].trip
+                    c_start = c_trip.start_sec
+                    c_dir = c_trip.direction_id
+                    pos = bisect.bisect_left(r_starts, c_start)
+                    prev_start = None
+                    for k in range(pos - 1, -1, -1):
+                        if r_tis[k] not in ov_set and (c_dir is None or r_dirs[k] == c_dir):
+                            prev_start = r_starts[k]
+                            break
+                    next_start = None
+                    for k in range(pos, len(r_starts)):
+                        if r_tis[k] not in ov_set and (c_dir is None or r_dirs[k] == c_dir):
+                            next_start = r_starts[k]
+                            break
+                    if prev_start is not None and next_start is not None:
+                        if (next_start - prev_start) > cfg.max_headway_sec:
+                            return False, []
+                return True, overlapping
+
+            remaining_route_trips = [ti for ti in route_trip_indices[home_rid] if ti not in cancelled_by_reassign and ti not in ov_set]
             in_win = sum(
                 1
                 for ti in remaining_route_trips
@@ -536,7 +642,6 @@ class SimulationEngine:
             if in_win < cfg.min_buses_per_route:
                 return False, []
 
-            # Max headway cap check per direction (or route overall) around each cancelled trip
             for ci in overlapping:
                 c_trip = assignments[ci].trip
                 same_dir = [
@@ -559,11 +664,23 @@ class SimulationEngine:
 
         def build_policy_state(t_now: int) -> PolicyState:
             sq_obs: dict[str, StopQueueObs] = {}
+            cut_5m = float(t_now) - 300.0
+            cut_10m = float(t_now) - 600.0
+            cut_15m = float(t_now) - 900.0
             for sid, q in stop_queues.items():
                 if not q:
                     continue
                 stop_obj = self.network.stops[sid]
                 waits = [max(0.0, float(t_now) - r.created_at_sec) for r in q]
+                atimes = stop_arrival_times_hist.get(sid)
+                if atimes:
+                    while atimes and atimes[0] <= cut_15m:
+                        atimes.popleft()
+                    a5 = sum(1 for t_a in atimes if t_a > cut_5m)
+                    a10 = sum(1 for t_a in atimes if t_a > cut_10m)
+                    a15 = len(atimes)
+                else:
+                    a5 = a10 = a15 = 0
                 sq_obs[sid] = StopQueueObs(
                     stop_id=sid,
                     lat=stop_obj.lat,
@@ -572,6 +689,26 @@ class SimulationEngine:
                     bypassed_count=sum(1 for r in q if r.status == "bypassed"),
                     oldest_wait_sec=max(waits),
                     mean_wait_sec=sum(waits) / len(waits),
+                    wait_p95_sec=float(np.percentile(waits, 95)),
+                    arrivals_5m=a5,
+                    arrivals_10m=a10,
+                    arrivals_15m=a15,
+                    w_ward_routes=float(stop_obj.w_ward_routes),
+                )
+
+            precomputed_route_data: dict[str, tuple[list[int], list[int], list[int | None], list[int]]] = {}
+            for rid, t_list in route_trip_indices.items():
+                items = [
+                    (assignments[ti].trip.start_sec, assignments[ti].trip.end_sec, assignments[ti].trip.direction_id, ti)
+                    for ti in t_list
+                    if ti not in cancelled_by_reassign
+                ]
+                items.sort(key=lambda x: x[0])
+                precomputed_route_data[rid] = (
+                    [x[0] for x in items],
+                    [x[1] for x in items],
+                    [x[2] for x in items],
+                    [x[3] for x in items],
                 )
 
             bus_obs: dict[str, BusObs] = {}
@@ -580,14 +717,13 @@ class SimulationEngine:
                 act_ti = bus_active_trip[bid]
                 onboard_cnt = len(active_trips[act_ti].onboard) if act_ti is not None and act_ti in active_trips else 0
                 lat_b, lon_b = bus_pos_ll[bid]
-                next_start = min(
-                    (
-                        assignments[ti].trip.start_sec
-                        for ti in bus_trip_indices[bid]
-                        if ti not in cancelled_by_reassign and assignments[ti].trip.start_sec >= t_now
-                    ),
-                    default=None,
-                )
+                next_start = None
+                for ti in bus_trip_indices[bid]:
+                    if ti not in cancelled_by_reassign:
+                        st_s = assignments[ti].trip.start_sec
+                        if st_s >= t_now:
+                            next_start = st_s
+                            break
                 is_idle = act_ti is None and bus_deadhead_until[bid] <= t_now
                 bus_obs[bid] = BusObs(
                     bus_id=bid,
@@ -602,7 +738,9 @@ class SimulationEngine:
                     next_trip_start_sec=next_start,
                 )
                 if is_idle and bus_cooldown_until[bid] <= t_now:
-                    ok_donor, _ = can_reassign_bus(bid, t_now, t_now + 3600)
+                    ok_donor, _ = can_reassign_bus(
+                        bid, t_now, t_now + 3600, precomputed_route_data=precomputed_route_data
+                    )
                     if ok_donor:
                         donors.append(
                             DonorBusCandidate(
@@ -712,12 +850,152 @@ class SimulationEngine:
                 )
                 accepted += 1
 
-        for t_idx in range(n_ticks):
+        from simulator.sinks import NullSink
+
+        is_null_sink = type(self.sink) is NullSink
+        pending_forced: list[ReassignAction] = list(forced_actions or ())
+        twin_series: list[dict[str, Any]] = []
+        twin_t0 = int(fork_state["t0"]) if fork_state is not None else start_sec
+        twin_focus = set(sample_stops or ())
+        prev_sample_waiting: dict[str, int] = {
+            sid: len(stop_queues.get(sid, ())) for sid in twin_focus
+        }
+        next_sample_sec = twin_t0
+
+        def _capture_fork_snapshot(cur_t0: int) -> dict[str, Any]:
+            from dataclasses import replace as _dc_replace
+
+            return {
+                "t0": cur_t0,
+                "start_sec": start_sec,
+                "seed": cfg.seed,
+                "base_rate": cfg.base_rate,
+                "boarding_order": cfg.boarding_order,
+                "scenario_name": scenario.name if scenario is not None else None,
+                "rng_state": self.rng.bit_generator.state,
+                "anom_rng_state": self.anom_rng.bit_generator.state,
+                "sensor_rng_state": self.sensor_rng.bit_generator.state,
+                "seq_counter": self.demand._seq_counter,
+                "cancelled_by_reassign": set(cancelled_by_reassign),
+                "bus_active_trip": dict(bus_active_trip),
+                "bus_current_route": dict(bus_current_route),
+                "bus_deadhead_until": dict(bus_deadhead_until),
+                "bus_cooldown_until": dict(bus_cooldown_until),
+                "bus_pos_ll": dict(bus_pos_ll),
+                "zone_stop_sets": [(zn, set(zs), m, s, e) for zn, zs, m, s, e in zone_stop_sets],
+                "extra_assignments": [
+                    (assignments[i].trip, assignments[i].bus_id)
+                    for i in range(base_assignment_count, len(assignments))
+                ],
+                "active_trips": {
+                    ti: BusState(
+                        bus_id=b.bus_id,
+                        route_id=b.route_id,
+                        trip_id=b.trip_id,
+                        pattern_id=b.pattern_id,
+                        capacity=b.capacity,
+                        status=b.status,
+                        last_pos_emit_sec=b.last_pos_emit_sec,
+                        max_load_seen=b.max_load_seen,
+                        onboard=[_dc_replace(r) for r in b.onboard],
+                    )
+                    for ti, b in active_trips.items()
+                },
+                "stop_queues": {
+                    sid: [_dc_replace(r) for r in q]
+                    for sid, q in stop_queues.items()
+                    if q
+                },
+            }
+
+        def _record_twin_sample(cur_sec: int) -> None:
+            if not twin_focus:
+                return
+            import yaml
+            from simulator.config import DEFAULT_CONSTANTS_PATH
+
+            if not hasattr(_record_twin_sample, "_consts"):
+                _record_twin_sample._consts = yaml.safe_load(DEFAULT_CONSTANTS_PATH.read_text(encoding="utf-8"))  # type: ignore[attr-defined]
+            rc = _record_twin_sample._consts  # type: ignore[attr-defined]
+            cw = rc["cpi"]["weights"]
+            sla = rc["sla"]
+            cap = max(1, int(rc["fleet"]["default_bus_capacity"]))
+            dens_ref = float(sla.get("density_ref_count", 250))
+            gr_ref = float(sla.get("growth_ref_rate_per_min", 6.0))
+            uns_ref = float(sla.get("unserved_ref_count", 250))
+            wait_sat = float(rc["cpi"]["wait_saturation_multiplier"]) * float(sla["horizon_sec"])
+            min_floor = int(sla["min_available_seats_floor"])
+
+            route_free: dict[str, int] = defaultdict(int)
+            for b in active_trips.values():
+                route_free[b.route_id] += max(0, b.capacity - len(b.onboard))
+            stop_route_map = getattr(self.network, "stop_routes", None)
+
+            cpis: list[float] = []
+            cur_waits: list[float] = []
+            waiting_tot = 0
+            bypassed_now = 0
+            abnd_tot = sum(stop_abandoned.get(sid, 0) for sid in twin_focus)
+            dt_sample_min = max(1.0, sample_interval_sec / 60.0)
+
+            for sid in twin_focus:
+                q = stop_queues.get(sid, ())
+                w = len(q)
+                waiting_tot += w
+                prev_w = prev_sample_waiting.get(sid, w)
+                gr = max(0.0, (w - prev_w) / dt_sample_min)
+                prev_sample_waiting[sid] = w
+                if w == 0:
+                    cpis.append(0.0)
+                    continue
+                byp = sum(1 for r in q if r.status == "bypassed" or r.bypass_count > 0)
+                bypassed_now += byp
+                waits_s = [max(0.0, float(cur_sec) - r.created_at_sec) for r in q]
+                cur_waits.extend(waits_s)
+                wp95 = float(np.percentile(waits_s, 95))
+                if stop_route_map is not None:
+                    avail = sum(route_free.get(rid, 0) for rid in stop_route_map.get(sid, ()))
+                else:
+                    avail = 0
+                c_avail = max(min_floor, avail)
+                cpi_s = 100.0 * (
+                    cw["density"] * min(1.0, w / dens_ref)
+                    + cw["wait_time"] * min(1.0, wp95 / wait_sat)
+                    + cw["capacity_shortage"] * min(1.0, max(0.0, w - c_avail) / float(w))
+                    + cw["growth_rate"] * min(1.0, gr / gr_ref)
+                    + cw["unserved"] * min(1.0, byp / uns_ref)
+                )
+                cpis.append(min(100.0, max(0.0, cpi_s)))
+
+            window_waits = list(cur_waits)
+            for sid in twin_focus:
+                window_waits.extend(stop_effective_waits.get(sid, ()))
+            mean_wait = round(float(np.mean(window_waits)), 2) if window_waits else 0.0
+            mean_cpi = round(float(np.mean(cpis)), 2) if cpis else 0.0
+
+            twin_series.append(
+                {
+                    "offset_min": int(round((cur_sec - twin_t0) / 60.0)),
+                    "sim_time_sec": cur_sec,
+                    "mean_cpi": mean_cpi,
+                    "mean_wait_sec": mean_wait,
+                    "waiting_passengers": waiting_tot,
+                    "unserved_count": bypassed_now + abnd_tot,
+                }
+            )
+
+        if fork_state is not None and twin_focus:
+            _record_twin_sample(twin_t0)
+            next_sample_sec = twin_t0 + sample_interval_sec
+
+        for t_idx in range(start_tick_idx, n_ticks):
             t0 = start_sec + t_idx * tick_sec
             dt = min(tick_sec, end_sec - t0)
 
             if control is not None:
                 while getattr(control, "paused", False) and not getattr(control, "stop_requested", False):
+                    if getattr(control, "has_snapshot_request", lambda: False)():
+                        control.fulfill_snapshot(_capture_fork_snapshot(t0))
                     time.sleep(0.05)
                 if getattr(control, "stop_requested", False):
                     break
@@ -764,7 +1042,11 @@ class SimulationEngine:
                         abandon_at_sec=t_arr + cfg.patience_mean_sec,
                     )
                     stop_queues[sid].append(req_obj)
+                    if req_obj.abandon_at_sec < stop_min_abandon.get(sid, float("inf")):
+                        stop_min_abandon[sid] = req_obj.abandon_at_sec
                     stop_arrivals[sid] += 1
+                    if track_policy_arrivals:
+                        stop_arrival_times_hist[sid].append(t_arr)
                     summary.total_arrivals += 1
 
                 # Drain external ReassignActions pushed from backend admin accept
@@ -772,13 +1054,27 @@ class SimulationEngine:
                 if ext_actions:
                     execute_reassignments(ext_actions, t0)
 
+                if getattr(control, "has_snapshot_request", lambda: False)():
+                    control.fulfill_snapshot(_capture_fork_snapshot(t0))
+
+            # Apply forced twin actions (retried across ticks if a target bus is finishing a trip)
+            if pending_forced:
+                still_pending: list[ReassignAction] = []
+                for act in pending_forced:
+                    before_cnt = summary.buses_moved
+                    execute_reassignments([act], t0)
+                    if summary.buses_moved == before_cnt:
+                        still_pending.append(act)
+                pending_forced = still_pending
+
             # Policy decision hook every decision_interval_sec
             if cfg.decision_interval_sec > 0 and (t0 - start_sec) % cfg.decision_interval_sec == 0:
-                p_state = build_policy_state(t0)
                 recent_sensor_buffer.clear()
-                actions = active_policy.decide(p_state, t0)
-                if actions:
-                    execute_reassignments(actions, t0)
+                if type(active_policy) is not FixedSchedulePolicy:
+                    p_state = build_policy_state(t0)
+                    actions = active_policy.decide(p_state, t0)
+                    if actions:
+                        execute_reassignments(actions, t0)
 
             for trip_idx in tick_starts[t_idx]:
                 if trip_idx in cancelled_by_reassign:
@@ -842,6 +1138,8 @@ class SimulationEngine:
                     summary.total_arrivals += 1
                     hourly_arrivals[int(pax.created_at_sec // 3600) % 24] += 1
                     stop_arrivals[req.stop_id] += 1
+                    if track_policy_arrivals:
+                        stop_arrival_times_hist[req.stop_id].append(req.created_at_sec)
 
             events = tick_events[t_idx]
             if events:
@@ -1103,12 +1401,13 @@ class SimulationEngine:
                 if qlen > summary.peak_waiting_by_stop.get(sid, 0):
                     summary.peak_waiting_by_stop[sid] = qlen
 
-            for trip_idx, bus in active_trips.items():
-                if t0 - bus.last_pos_emit_sec >= cfg.bus_position_interval_sec:
-                    pos = self._emit_position_for_trip(bus, assignments[trip_idx].trip, t0)
-                    if pos is not None:
-                        bus_pos_ll[bus.bus_id] = (pos.lat, pos.lon)
-                        summary.bus_positions_emitted += 1
+            if not is_null_sink:
+                for trip_idx, bus in active_trips.items():
+                    if t0 - bus.last_pos_emit_sec >= cfg.bus_position_interval_sec:
+                        pos = self._emit_position_for_trip(bus, assignments[trip_idx].trip, t0)
+                        if pos is not None:
+                            bus_pos_ll[bus.bus_id] = (pos.lat, pos.lon)
+                            summary.bus_positions_emitted += 1
 
             for trip_idx in tick_ends[t_idx]:
                 if trip_idx in cancelled_by_reassign:
@@ -1184,12 +1483,17 @@ class SimulationEngine:
                     )
 
             if control is not None:
-                self.sink.flush()
+                if t_idx % 3 == 0:
+                    self.sink.flush()
                 spd = getattr(control, "speed_factor", cfg.simulation_speed)
                 if spd > 0:
                     time.sleep(dt / spd)
             elif cfg.simulation_speed > 0:
                 time.sleep(dt / cfg.simulation_speed)
+
+            if fork_state is not None and twin_focus and (t0 + dt) >= next_sample_sec:
+                _record_twin_sample(t0 + dt)
+                next_sample_sec += sample_interval_sec
 
         summary.trips_run = len(trips_started)
         summary.distinct_bypassed_requests = len(bypassed_ids)
@@ -1383,6 +1687,10 @@ class SimulationEngine:
             "route_failure_summaries": route_failure_summaries,
             "reassignment": {
                 "policy": active_policy.name,
+                "forecast_hook": getattr(active_policy, "forecast_hook_name", "none"),
+                "approvals_count": len(
+                    {(a["time_sec"], a["from_route_id"], a["to_route_id"]) for a in reassignment_actions_log}
+                ),
                 "buses_moved": summary.buses_moved,
                 "reassigned_trips": summary.reassigned_trips,
                 "total_deadhead_sec": summary.total_deadhead_sec,
@@ -1416,6 +1724,7 @@ class SimulationEngine:
                 else 0.0,
             },
             "anomalies_by_type": dict(sorted(summary.anomalies_by_type.items())),
+            "twin_series": twin_series,
         }
 
         self.sink.flush()

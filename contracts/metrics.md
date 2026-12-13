@@ -29,7 +29,7 @@ Measures crowding severity at stop $s$ at time $t$ across all **5 Objective-7 di
 ### Inputs (from `contracts/constants.yaml`)
 - $W_s(t) = |\mathcal{W}_s(t)|$: currently waiting + bypassed passengers (`crowd_snapshots.waiting`).
 - $U_s(t) = |\mathcal{U}_s(t)|$: currently unserved/bypassed passengers (`crowd_snapshots.unserved`).
-- $C = 50$ (`fleet.default_bus_capacity`): standard stop/bus load normalization denominator.
+- $D_{\text{ref}} = 250$ (`sla.density_ref_count`): stop queue density normalization denominator.
 - $H = \tau_{\text{ref}} = 900\text{ s}$ (`sla.horizon_sec`): 15-minute arrival lookahead and SLA wait reference.
 - $F_{\text{floor}} = 5$ (`sla.min_available_seats_floor`): minimum seat-supply floor when no bus arrives within $H$ (or arriving buses are full).
 - $C_{\text{avail}}(s, t)$: available seats on buses serving stop $s$ arriving within horizon $H$:
@@ -39,11 +39,11 @@ Measures crowding severity at stop $s$ at time $t$ across all **5 Objective-7 di
 - $g_s(t)$: positive queue growth rate (passengers/minute) over $\Delta t = \text{sla.growth\_window\_sec} = 300\text{ s}$:
   $$g_s(t) = \max\!\left(0,\ \frac{W_s(t) - W_s(t - \Delta t)}{\Delta t / 60}\right)$$
   *(Stored signed or non-negative in `crowd_snapshots.growth_rate`; $W_s(t - \Delta t)$ defaults to `0` if no snapshot exists at $t - \Delta t$.)*
-- Normalization constants: $M_{\text{wait}} = \text{cpi.wait\_saturation\_multiplier} = 2.0$, $g_{\text{ref}} = \text{sla.growth\_ref\_rate\_per\_min} = 2.0\text{ pax/min}$, $U_{\text{ref}} = \text{sla.unserved\_ref\_count} = 25$.
+- Normalization constants: $M_{\text{wait}} = \text{cpi.wait\_saturation\_multiplier} = 4.0$, $g_{\text{ref}} = \text{sla.growth\_ref\_rate\_per\_min} = 6.0\text{ pax/min}$, $U_{\text{ref}} = \text{sla.unserved\_ref\_count} = 250$.
 
 ### Normalized Terms (each in $[0, 1]$)
 1. **Density**:
-   $$T_{\text{density}}(s, t) = \text{clip}\!\left(\frac{W_s(t)}{C},\ 0,\ 1\right)$$
+   $$T_{\text{density}}(s, t) = \text{clip}\!\left(\frac{W_s(t)}{D_{\text{ref}}},\ 0,\ 1\right)$$
 2. **Wait time**:
    $$T_{\text{wait}}(s, t) = \text{clip}\!\left(\frac{\text{wait\_p95}(s, t)}{M_{\text{wait}} \cdot \tau_{\text{ref}}},\ 0,\ 1\right)$$
 3. **Capacity shortage** (fraction of waiting queue exceeding incoming available seats; $0$ if $W_s(t) = 0$):
@@ -54,9 +54,9 @@ Measures crowding severity at stop $s$ at time $t$ across all **5 Objective-7 di
    $$T_{\text{unserved}}(s, t) = \text{clip}\!\left(\frac{U_s(t)}{U_{\text{ref}}},\ 0,\ 1\right)$$
 
 ### Formula
-Using weights from `cpi.weights` ($0.25 + 0.25 + 0.20 + 0.15 + 0.15 = 1.00$):
+Using weights from `cpi.weights` ($0.25 + 0.15 + 0.15 + 0.20 + 0.25 = 1.00$):
 
-$$\text{CPI}(s, t) = 100 \cdot \bigl(0.25\, T_{\text{density}}(s, t) + 0.25\, T_{\text{wait}}(s, t) + 0.20\, T_{\text{shortage}}(s, t) + 0.15\, T_{\text{growth}}(s, t) + 0.15\, T_{\text{unserved}}(s, t)\bigr)$$
+$$\text{CPI}(s, t) = 100 \cdot \bigl(0.25\, T_{\text{density}}(s, t) + 0.15\, T_{\text{wait}}(s, t) + 0.15\, T_{\text{shortage}}(s, t) + 0.20\, T_{\text{growth}}(s, t) + 0.25\, T_{\text{unserved}}(s, t)\bigr)$$
 
 ### Edge Cases & Severity Bands
 - If $W_s(t) = 0$ and $U_s(t) = 0$, then $\text{wait\_p95} = 0$, $g_s(t) = 0$, and $\text{CPI}(s, t) = 0.0$.

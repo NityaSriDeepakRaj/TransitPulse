@@ -24,7 +24,7 @@ def test_apisink_streams_batches_without_reading_ground_truth() -> None:
         return httpx.Response(202, json={"accepted": len(body.get("items", []))})
 
     client = httpx.Client(transport=httpx.MockTransport(handler))
-    sink = ApiSink(api_base_url="http://backend.local/api/v1", batch_size=100, client=client)
+    sink = ApiSink(api_base_url="http://backend.local/api/v1", password="sim123", batch_size=100, client=client)
 
     sink.register_buses([BusState("BUS-1", "R1", "T1", "R1:p1", 50)])
     sink.emit_queue_request(

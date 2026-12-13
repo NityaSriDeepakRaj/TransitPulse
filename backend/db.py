@@ -10,7 +10,8 @@ from typing import Any
 from psycopg.types.json import Jsonb
 from psycopg_pool import ConnectionPool
 
-from backend.auth import DEMO_ACCOUNTS, hash_password
+from backend.auth import build_demo_accounts, hash_password
+from backend.config import Settings
 from backend.state import (
     AccountRecord,
     AdminDecisionRecord,
@@ -64,7 +65,7 @@ class Database:
             logger.exception("Database ping failed")
             return False
 
-    def load_static_into_state(self, state: RuntimeState) -> bool:
+    def load_static_into_state(self, state: RuntimeState, settings: Settings | None = None) -> bool:
         """Load static GTFS/ward/depot tables and accounts/buses/assignments from PostgreSQL."""
         if self.pool is None:
             return False
@@ -155,23 +156,39 @@ class Database:
                             float(lon) if lon is not None else None,
                         )
 
-        self.seed_demo_accounts_and_assignments(state)
+        self.seed_demo_accounts_and_assignments(state, settings=settings)
         self.load_runtime_snapshot(state)
         return True
 
-    def seed_demo_accounts_and_assignments(self, state: RuntimeState) -> None:
-        """Seed demo accounts into `accounts` and initial demo buses/driver_assignments if missing."""
+    def seed_demo_accounts_and_assignments(
+        self,
+        state: RuntimeState,
+        settings: Settings | None = None,
+    ) -> None:
+        """Seed demo accounts into `accounts` using .env/Settings passwords and initial demo buses."""
+        demo_accounts = (
+            build_demo_accounts(
+                settings.demo_admin_password,
+                settings.demo_driver_password,
+                settings.demo_simulator_password,
+            )
+            if settings is not None
+            else []
+        )
         if self.pool is not None:
             with self.pool.connection() as conn:
                 with conn.transaction():
                     with conn.cursor() as cur:
-                        for acc_id, role, dname, uname, plain_pw in DEMO_ACCOUNTS:
+                        for acc_id, role, dname, uname, plain_pw in demo_accounts:
                             pw_hash = hash_password(plain_pw)
                             cur.execute(
                                 """
                                 INSERT INTO accounts (id, role, display_name, username, password_hash, is_active)
                                 VALUES (%s, %s, %s, %s, %s, TRUE)
-                                ON CONFLICT (id) DO NOTHING;
+                                ON CONFLICT (id) DO UPDATE SET
+                                    password_hash = EXCLUDED.password_hash,
+                                    display_name = EXCLUDED.display_name,
+                                    is_active = TRUE;
                                 """,
                                 (acc_id, role, dname, uname, pw_hash),
                             )
@@ -257,7 +274,7 @@ class Database:
                                 )
         else:
             # In-memory fallback seeding (for unit tests with null DB)
-            seed_in_memory_demo(state)
+            seed_in_memory_demo(state, settings=settings)
 
     def load_runtime_snapshot(self, state: RuntimeState) -> None:
         """Load recent active queues, recommendations, and anomalies from DB (never anomaly_ground_truth)."""
@@ -365,16 +382,20 @@ class Database:
         with self.pool.connection() as conn:
             with conn.transaction():
                 with conn.cursor() as cur:
-                    for req in items:
-                        if req.passenger_id:
-                            cur.execute(
-                                """
-                                INSERT INTO passengers (passenger_id, priority_class, created_at)
-                                VALUES (%s, %s, %s)
-                                ON CONFLICT (passenger_id) DO NOTHING;
-                                """,
-                                (req.passenger_id, req.priority_class, req.created_at),
-                            )
+                    pax_rows = [
+                        (r.passenger_id, r.priority_class, r.created_at)
+                        for r in items
+                        if r.passenger_id
+                    ]
+                    if pax_rows:
+                        cur.executemany(
+                            """
+                            INSERT INTO passengers (passenger_id, priority_class, created_at)
+                            VALUES (%s, %s, %s)
+                            ON CONFLICT (passenger_id) DO NOTHING;
+                            """,
+                            pax_rows,
+                        )
                     cur.executemany(
                         """
                         INSERT INTO queue_requests (
@@ -435,12 +456,12 @@ class Database:
         with self.pool.connection() as conn:
             with conn.transaction():
                 with conn.cursor() as cur:
-                    bus_ids = sorted({r[1] for r in rows})
-                    for bid in bus_ids:
-                        cur.execute(
+                    bus_ids = [(bid,) for bid in sorted({r[1] for r in rows})]
+                    if bus_ids:
+                        cur.executemany(
                             "INSERT INTO buses (bus_id, capacity, status) VALUES (%s, 50, 'active') "
                             "ON CONFLICT (bus_id) DO NOTHING;",
-                            (bid,),
+                            bus_ids,
                         )
                     cur.executemany(
                         """
@@ -469,13 +490,13 @@ class Database:
         with self.pool.connection() as conn:
             with conn.transaction():
                 with conn.cursor() as cur:
-                    for t in items:
-                        if t.passenger_id:
-                            cur.execute(
-                                "INSERT INTO passengers (passenger_id, priority_class) VALUES (%s, 'general') "
-                                "ON CONFLICT (passenger_id) DO NOTHING;",
-                                (t.passenger_id,),
-                            )
+                    pax_rows = [(t.passenger_id,) for t in items if t.passenger_id]
+                    if pax_rows:
+                        cur.executemany(
+                            "INSERT INTO passengers (passenger_id, priority_class) VALUES (%s, 'general') "
+                            "ON CONFLICT (passenger_id) DO NOTHING;",
+                            pax_rows,
+                        )
                     cur.executemany(
                         """
                         INSERT INTO tickets (
@@ -731,10 +752,21 @@ class Database:
                 with conn.transaction():
                     with conn.cursor() as cur:
                         cur.execute(
-                            "UPDATE driver_assignments SET valid_to = %s "
+                            "UPDATE driver_assignments SET valid_to = GREATEST(valid_from, %s) "
                             "WHERE (driver_id = %s OR bus_id = %s) AND valid_to IS NULL;",
                             (valid_from, driver_id, bus_id),
                         )
+                        cur.execute(
+                            """
+                            SELECT COALESCE(MAX(valid_to), %s)
+                            FROM driver_assignments
+                            WHERE driver_id = %s OR bus_id = %s;
+                            """,
+                            (valid_from, driver_id, bus_id),
+                        )
+                        max_prev_to = cur.fetchone()[0]
+                        eff_from = max(valid_from, max_prev_to) if max_prev_to is not None else valid_from
+                        rec.valid_from = eff_from
                         cur.execute(
                             """
                             INSERT INTO driver_assignments (
@@ -742,7 +774,7 @@ class Database:
                             )
                             VALUES (%s, %s, %s, %s, %s, %s, NULL);
                             """,
-                            (assignment_id, driver_id, bus_id, route_id, trip_id, valid_from),
+                            (assignment_id, driver_id, bus_id, route_id, trip_id, eff_from),
                         )
                         cur.execute(
                             """
@@ -757,6 +789,46 @@ class Database:
                             (route_id, trip_id, driver_id, bus_id),
                         )
         return rec
+
+    def query_flow_pairs(
+        self,
+        since_dt: datetime,
+        until_dt: datetime,
+        limit: int = 25000,
+    ) -> tuple[list[tuple[str, str, str | None]], list[tuple[str, str, str | None]]]:
+        """Read recent OD pairs from tickets and queue_requests operational tables."""
+        if self.pool is None:
+            return [], []
+        with self.pool.connection() as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    """
+                    SELECT origin_stop, destination_stop, passenger_id::text
+                    FROM tickets
+                    WHERE issued_at >= %s
+                      AND issued_at <= %s
+                      AND destination_stop IS NOT NULL
+                    ORDER BY issued_at DESC
+                    LIMIT %s;
+                    """,
+                    (since_dt, until_dt, limit),
+                )
+                ticket_rows = [(str(r[0]), str(r[1]), r[2]) for r in cur.fetchall()]
+                cur.execute(
+                    """
+                    SELECT stop_id, destination_stop_id, passenger_id::text
+                    FROM queue_requests
+                    WHERE created_at >= %s
+                      AND created_at <= %s
+                      AND destination_stop_id IS NOT NULL
+                      AND status <> 'abandoned'
+                    ORDER BY created_at DESC
+                    LIMIT %s;
+                    """,
+                    (since_dt, until_dt, limit),
+                )
+                queue_rows = [(str(r[0]), str(r[1]), r[2]) for r in cur.fetchall()]
+        return ticket_rows, queue_rows
 
     def reset_runtime_tables(self) -> None:
         if self.pool is None:
@@ -780,11 +852,20 @@ class Database:
                     )
 
 
-def seed_in_memory_demo(state: RuntimeState) -> None:
+def seed_in_memory_demo(state: RuntimeState, settings: Settings | None = None) -> None:
     """Seed demo accounts and initial bus/driver assignments purely in memory."""
+    demo_accounts = (
+        build_demo_accounts(
+            settings.demo_admin_password,
+            settings.demo_driver_password,
+            settings.demo_simulator_password,
+        )
+        if settings is not None
+        else []
+    )
     with state.lock:
-        if not state.accounts_by_username:
-            for acc_id, role, dname, uname, plain_pw in DEMO_ACCOUNTS:
+        if not state.accounts_by_username and demo_accounts:
+            for acc_id, role, dname, uname, plain_pw in demo_accounts:
                 rec = AccountRecord(
                     id=acc_id,
                     role=role,

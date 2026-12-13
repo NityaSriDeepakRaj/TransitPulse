@@ -8,6 +8,7 @@ from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
+from dotenv import load_dotenv
 from fastapi import FastAPI, HTTPException, status
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, Field
@@ -18,6 +19,7 @@ from simulator.network import TransitNetwork
 from simulator.policies import FixedSchedulePolicy, PatternCandidateObs, ReassignAction
 from simulator.scenarios import ScenarioSpec, load_scenario, select_stops_in_radius
 from simulator.sinks import ApiSink, EventSink, NullSink
+from simulator.twin import PreviewTimeoutError, TwinPreviewRunner
 
 SCENARIOS_DIR = ROOT_DIR / "simulator" / "scenarios"
 
@@ -53,6 +55,14 @@ class ExternalQueueRequest(BaseModel):
     created_at: str | None = None
 
 
+class PreviewRequest(BaseModel):
+    recommendation_id: str
+    to_route_id: str
+    actions: list[dict[str, Any]] = Field(default_factory=list)
+    focus_stop_ids: list[str] = Field(default_factory=list)
+    timeout_sec: float = Field(default=20.0, gt=0.1, le=30.0)
+
+
 class RealtimeControl:
     """Thread-safe control bridge between FastAPI (8100) and SimulationEngine.run()."""
 
@@ -66,11 +76,15 @@ class RealtimeControl:
         self.current_sim_time_sec: int | None = None
         self.current_sim_ts: str | None = None
         self.fair_triggered: bool = False
+        self.actions_applied_count: int = 0
 
         self._pending_zone_surges: list[tuple[str, float, float, float, float, int]] = []
         self._pending_actions: list[dict[str, Any]] = []
         self._pending_queue_joins: list[dict[str, Any]] = []
         self._pending_cancellations: list[str] = []
+        self._snapshot_requested: bool = False
+        self._snapshot_event = threading.Event()
+        self._snapshot_data: dict[str, Any] | None = None
 
     def reset(self, scenario_name: str, speed_factor: float) -> None:
         with self._lock:
@@ -82,10 +96,38 @@ class RealtimeControl:
             self.current_sim_time_sec = None
             self.current_sim_ts = None
             self.fair_triggered = False
+            self.actions_applied_count = 0
             self._pending_zone_surges.clear()
             self._pending_actions.clear()
             self._pending_queue_joins.clear()
             self._pending_cancellations.clear()
+            self._snapshot_requested = False
+            self._snapshot_data = None
+            self._snapshot_event.clear()
+
+    def has_snapshot_request(self) -> bool:
+        with self._lock:
+            return self._snapshot_requested
+
+    def fulfill_snapshot(self, snap: dict[str, Any]) -> None:
+        with self._lock:
+            self._snapshot_data = snap
+            self._snapshot_requested = False
+        self._snapshot_event.set()
+
+    def request_snapshot(self, timeout_sec: float = 2.0) -> dict[str, Any] | None:
+        with self._lock:
+            if not self.running:
+                return None
+            self._snapshot_data = None
+            self._snapshot_event.clear()
+            self._snapshot_requested = True
+        if not self._snapshot_event.wait(timeout=timeout_sec):
+            with self._lock:
+                self._snapshot_requested = False
+            return None
+        with self._lock:
+            return self._snapshot_data
 
     def update_clock(self, t_sec: int, ts_iso: str) -> None:
         with self._lock:
@@ -149,6 +191,9 @@ class RealtimeControl:
                     reason=str(act.get("reason") or "admin_approved"),
                 )
             )
+        if out:
+            with self._lock:
+                self.actions_applied_count += len(out)
         return out
 
     def queue_external_join(self, req: dict[str, Any]) -> None:
@@ -181,6 +226,7 @@ class RealtimeControl:
                 "sim_time_sec": self.current_sim_time_sec,
                 "sim_ts": self.current_sim_ts,
                 "fair_triggered": self.fair_triggered,
+                "actions_applied_count": self.actions_applied_count,
                 "connected": True,
             }
 
@@ -189,12 +235,16 @@ class SimulatorServiceManager:
     """Manages background simulation thread and static network loading."""
 
     def __init__(self) -> None:
+        env_path = ROOT_DIR / ".env"
+        if env_path.exists():
+            load_dotenv(env_path, override=False)
         self.cfg = load_config()
         self.network: TransitNetwork | None = None
         self.control = RealtimeControl()
         self._thread: threading.Thread | None = None
         self._lock = threading.Lock()
         self._selected_scenario: str = "normal_weekday"
+        self.twin_runner = TwinPreviewRunner(timeout_sec=20.0)
 
     def ensure_network(self) -> TransitNetwork:
         if self.network is None:
@@ -315,6 +365,8 @@ def create_sim_app() -> FastAPI:
 
     @app.post("/control/trigger-fair")
     def trigger_fair() -> dict[str, Any]:
+        if not mgr.control.running:
+            mgr.start(StartRequest(scenario_name="normal_weekday", speed_factor=60.0))
         mgr.control.trigger_fair_now()
         return mgr.control.status_dict()
 
@@ -332,6 +384,31 @@ def create_sim_app() -> FastAPI:
     def cancel_external_queue_request(request_id: str) -> dict[str, Any]:
         mgr.control.queue_cancellation(request_id)
         return {"cancelled": request_id}
+
+    @app.post("/control/preview")
+    async def preview_impact(body: PreviewRequest) -> dict[str, Any]:
+        import asyncio as _asyncio
+
+        snap = await _asyncio.to_thread(mgr.control.request_snapshot, min(2.5, body.timeout_sec))
+        if snap is None:
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail="Live simulator is not running or did not yield a fork snapshot in time.",
+            )
+        try:
+            result = await mgr.twin_runner.run_preview(
+                fork_state=snap,
+                action_specs=body.actions,
+                to_route_id=body.to_route_id,
+                focus_stop_ids=body.focus_stop_ids or None,
+                timeout_sec=body.timeout_sec,
+            )
+        except PreviewTimeoutError as exc:
+            raise HTTPException(
+                status_code=status.HTTP_504_GATEWAY_TIMEOUT,
+                detail=str(exc),
+            ) from exc
+        return result
 
     return app
 

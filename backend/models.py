@@ -5,7 +5,7 @@ from __future__ import annotations
 from typing import Any, Literal
 from pydantic import BaseModel, Field
 
-Role = Literal["user", "driver", "admin", "simulator"]
+Role = Literal["user", "passenger", "driver", "admin", "simulator"]
 LoginRoleInput = Literal["user", "passenger", "driver", "admin", "simulator"]
 PriorityClass = Literal["general", "senior", "disabled", "student"]
 QueueStatus = Literal["waiting", "boarding", "bypassed", "abandoned", "served", "cancelled", "expired"]
@@ -37,6 +37,10 @@ class DriverAssignment(BaseModel):
     trip_id: str | None = None
     valid_from: str
     valid_to: str | None = None
+
+
+class GuestLoginRequest(BaseModel):
+    priority_class: PriorityClass = "general"
 
 
 class LoginRequest(BaseModel):
@@ -421,3 +425,100 @@ class DemoStatusResponse(BaseModel):
     sim_ts: str | None = None
     fair_triggered: bool = False
     connected: bool = False
+
+
+class ForecastHorizonPointOut(BaseModel):
+    horizon_min: int
+    predicted_cpi: float
+    baseline_cpi: float
+    with_dispatch_cpi: float
+
+
+class ForecastHistoryPointOut(BaseModel):
+    ts: str
+    offset_min: int
+    cpi: float
+
+
+class ForecastResponseOut(BaseModel):
+    target_type: Literal["stop", "zone"]
+    target_id: str
+    target_label: str
+    model_name: str
+    using_fallback: bool = False
+    generated_at: str
+    current_cpi: float
+    horizons: list[ForecastHorizonPointOut]
+    history: list[ForecastHistoryPointOut]
+    top_drivers: list[str] = Field(default_factory=list)
+
+
+class PreviewImpactPointOut(BaseModel):
+    offset_min: int
+    no_action_cpi: float
+    with_move_cpi: float
+    no_action_wait_sec: float
+    with_move_wait_sec: float
+    no_action_waiting: int
+    with_move_waiting: int
+    no_action_unserved: int
+    with_move_unserved: int
+
+
+class PreviewImpactSummaryOut(BaseModel):
+    avg_wait_delta_pct: float
+    waiting_now_delta: int
+    unserved_delta: int
+    cpi_delta: float
+    no_action_end_wait_sec: float
+    with_move_end_wait_sec: float
+    no_action_end_waiting: int
+    with_move_end_waiting: int
+    no_action_end_unserved: int
+    with_move_end_unserved: int
+
+
+class PreviewConservationOut(BaseModel):
+    bus_count_conserved: bool
+    no_action_buses: int
+    with_move_buses: int
+    max_bus_load_with_move: int
+    buses_moved: int
+
+
+class PreviewImpactResponseOut(BaseModel):
+    recommendation_id: str
+    estimate_mode: Literal["simulation", "forecast_fallback"]
+    estimate_label: str
+    cached: bool = False
+    horizon_min: int = 30
+    sample_interval_min: int = 2
+    focus_zone_label: str
+    focus_stop_count: int
+    series: list[PreviewImpactPointOut]
+    summary: PreviewImpactSummaryOut
+    conservation: PreviewConservationOut
+    warning: str | None = None
+
+
+class FlowNodeOut(BaseModel):
+    id: str
+    name: str
+    cpi: float
+    severity: Literal["calm", "rising", "crowded", "overcrowded"]
+    origin_count: int = Field(ge=0)
+    destination_count: int = Field(ge=0)
+
+
+class FlowLinkOut(BaseModel):
+    origin_zone: str
+    destination_zone: str
+    count: int = Field(ge=1)
+
+
+class AdminFlowsResponseOut(BaseModel):
+    window_min: int
+    generated_at: str
+    total_passengers: int = Field(ge=0)
+    nodes: list[FlowNodeOut]
+    links: list[FlowLinkOut]

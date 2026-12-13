@@ -1,0 +1,65 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+:root {
+  --tp-bg: #F6F7F9;
+  --tp-surface: #FFFFFF;
+  --tp-border: #E3E6EB;
+  --tp-text: #1F2933;
+  --tp-muted: #6B7683;
+  --tp-accent: #2F5D62;
+  --tp-accent-hover: #254A4E;
+  --tp-accent-soft: #EBF1F2;
+  --tp-info: #4A6FA5;
+
+  --tp-severity-low: #5B8C6E;
+  --tp-severity-moderate: #C9A24B;
+  --tp-severity-high: #C6713F;
+  --tp-severity-critical: #B0443C;
+}
+
+@layer base {
+  html,
+  body {
+    background-color: var(--tp-bg);
+    color: var(--tp-text);
+    -webkit-font-smoothing: antialiased;
+    -moz-osx-font-smoothing: grayscale;
+  }
+
+  * {
+    border-color: var(--tp-border);
+  }
+}
+
+/* Calm focus ring using single accent colour */
+button:focus-visible,
+a:focus-visible,
+input:focus-visible,
+[tabindex]:focus-visible {
+  outline: 2px solid var(--tp-accent);
+  outline-offset: 2px;
+}
+
+/* Slow 2s subtle pulse that respects reduced motion */
+@keyframes calm-pulse {
+  0%, 100% {
+    opacity: 1;
+    transform: scale(1);
+  }
+  50% {
+    opacity: 0.65;
+    transform: scale(0.96);
+  }
+}
+
+.animate-calm-pulse {
+  animation: calm-pulse 2s ease-in-out infinite;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .animate-calm-pulse {
+    animation: none;
+  }
+}

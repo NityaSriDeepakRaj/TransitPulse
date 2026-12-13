@@ -1,0 +1,154 @@
+{
+  "feature_names": [
+    "queue_size",
+    "unserved_count",
+    "wait_p95_sec",
+    "avg_wait_sec",
+    "max_wait_sec",
+    "arrivals_last_5m",
+    "arrivals_last_10m",
+    "arrivals_last_15m",
+    "arrival_rate_ratio",
+    "growth_rate",
+    "bus_load_mean_pct",
+    "available_seats",
+    "current_cpi",
+    "cpi_delta_5m",
+    "hour_of_day",
+    "n_routes",
+    "w_ward_routes"
+  ],
+  "horizons_min": [
+    5,
+    10,
+    15,
+    30
+  ],
+  "train_files": [
+    "basavanagudi_fair_seed142.npz",
+    "basavanagudi_fair_seed242.npz",
+    "basavanagudi_fair_seed42.npz",
+    "normal_weekday_seed142.npz",
+    "normal_weekday_seed242.npz",
+    "normal_weekday_seed42.npz",
+    "route_failure_401k_seed142.npz",
+    "route_failure_401k_seed42.npz",
+    "route_failure_500d_seed142.npz",
+    "route_failure_500d_seed42.npz",
+    "train_01_route_failure_seed85332.npz",
+    "train_01_route_failure_seed85432.npz",
+    "train_02_zone_surge_seed8902.npz",
+    "train_02_zone_surge_seed9002.npz",
+    "train_03_zone_surge_seed85986.npz",
+    "train_03_zone_surge_seed86086.npz",
+    "train_04_route_failure_seed60812.npz",
+    "train_04_route_failure_seed60912.npz",
+    "train_05_zone_surge_seed65951.npz",
+    "train_05_zone_surge_seed66051.npz",
+    "train_06_city_surge_seed10068.npz",
+    "train_06_city_surge_seed10168.npz"
+  ],
+  "val_files": [
+    "val_01_zone_surge_seed2271.npz",
+    "val_02_zone_plus_rain_seed44095.npz",
+    "val_03_zone_surge_seed56773.npz",
+    "val_04_zone_surge_seed32067.npz"
+  ],
+  "train_rows": 2399980,
+  "val_rows": 1200000,
+  "best_params": {
+    "num_leaves": 95,
+    "learning_rate": 0.05,
+    "min_child_samples": 120,
+    "feature_fraction": 0.8,
+    "bagging_fraction": 0.85,
+    "bagging_freq": 1
+  },
+  "tuning_results_h15": [
+    {
+      "candidate": 0,
+      "params": {
+        "num_leaves": 31,
+        "learning_rate": 0.08,
+        "min_child_samples": 60,
+        "feature_fraction": 0.85,
+        "bagging_fraction": 0.85,
+        "bagging_freq": 1
+      },
+      "best_iteration": 450,
+      "val_mae_h15": 1.6942
+    },
+    {
+      "candidate": 1,
+      "params": {
+        "num_leaves": 63,
+        "learning_rate": 0.06,
+        "min_child_samples": 100,
+        "feature_fraction": 0.85,
+        "bagging_fraction": 0.85,
+        "bagging_freq": 1
+      },
+      "best_iteration": 450,
+      "val_mae_h15": 1.6484
+    },
+    {
+      "candidate": 2,
+      "params": {
+        "num_leaves": 95,
+        "learning_rate": 0.05,
+        "min_child_samples": 120,
+        "feature_fraction": 0.8,
+        "bagging_fraction": 0.85,
+        "bagging_freq": 1
+      },
+      "best_iteration": 450,
+      "val_mae_h15": 1.6156
+    }
+  ],
+  "val_metrics": {
+    "5m": {
+      "lightgbm_mae": 1.3842,
+      "naive_mae": 1.7502,
+      "moving_avg_15m_mae": 1.7311,
+      "best_iteration": 600
+    },
+    "10m": {
+      "lightgbm_mae": 1.528,
+      "naive_mae": 1.8735,
+      "moving_avg_15m_mae": 1.8765,
+      "best_iteration": 600
+    },
+    "15m": {
+      "lightgbm_mae": 1.602,
+      "naive_mae": 2.0653,
+      "moving_avg_15m_mae": 2.0022,
+      "best_iteration": 600
+    },
+    "30m": {
+      "lightgbm_mae": 1.7188,
+      "naive_mae": 2.3335,
+      "moving_avg_15m_mae": 2.248,
+      "best_iteration": 600
+    }
+  },
+  "feature_active_means": {
+    "queue_size": 5.3064,
+    "unserved_count": 1.8289,
+    "wait_p95_sec": 394.2904,
+    "avg_wait_sec": 232.9718,
+    "max_wait_sec": 419.2657,
+    "arrivals_last_5m": 3.2961,
+    "arrivals_last_10m": 6.5941,
+    "arrivals_last_15m": 9.8337,
+    "arrival_rate_ratio": 1.0249,
+    "growth_rate": 0.2233,
+    "bus_load_mean_pct": 22.1209,
+    "available_seats": 1662.6494,
+    "current_cpi": 3.1232,
+    "cpi_delta_5m": 0.0357,
+    "hour_of_day": 14.0396,
+    "n_routes": 1.6199,
+    "w_ward_routes": 0.0017
+  },
+  "elapsed_sec": 1128.87
+}

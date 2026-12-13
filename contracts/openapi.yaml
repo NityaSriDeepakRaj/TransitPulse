@@ -77,6 +77,32 @@ paths:
         "401":
           $ref: "#/components/responses/Unauthorized"
 
+  /auth/guest:
+    post:
+      tags: [Auth]
+      summary: Issue an anonymous passenger guest JWT without credentials
+      description: |
+        Creates an anonymous `passengers` row (`passenger_id` + `priority_class` only, zero PII
+        in the database), assigns a random transient display name, and returns a Bearer JWT
+        with role `passenger`.
+      security: []
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                priority_class:
+                  $ref: "#/components/schemas/PriorityClass"
+      responses:
+        "200":
+          description: Guest session token
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/LoginResponse"
+
   /auth/me:
     get:
       tags: [Auth]
@@ -91,6 +117,32 @@ paths:
                 $ref: "#/components/schemas/AuthMeResponse"
         "401":
           $ref: "#/components/responses/Unauthorized"
+
+  /auth/guest:
+    post:
+      tags: [Auth]
+      summary: Issue an anonymous passenger guest JWT without credentials
+      description: |
+        Creates an anonymous `passengers` row (`passenger_id` + `priority_class` only, zero PII
+        in the database), assigns a random transient display name, and returns a Bearer JWT
+        with role `passenger`.
+      security: []
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                priority_class:
+                  $ref: "#/components/schemas/PriorityClass"
+      responses:
+        "200":
+          description: Guest session token
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/LoginResponse"
 
   # ---------------------------------------------------------------------------
   # SHARED TRANSIT NETWORK ENDPOINTS (user, driver, admin)
@@ -228,6 +280,30 @@ paths:
                     type: array
                     items:
                       $ref: "#/components/schemas/CrowdSnapshot"
+        "404":
+          $ref: "#/components/responses/NotFound"
+
+  /stops/{stop_id}/forecast:
+    get:
+      tags: [Network]
+      summary: Get multi-horizon (+5/+10/+15/+30 min) queue pressure CPI forecast for a stop
+      x-roles: [user, driver, admin]
+      parameters:
+        - $ref: "#/components/parameters/StopId"
+        - name: window_minutes
+          in: query
+          schema:
+            type: integer
+            minimum: 5
+            maximum: 180
+            default: 30
+      responses:
+        "200":
+          description: Stop CPI forecast and top feature drivers
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ForecastResponse"
         "404":
           $ref: "#/components/responses/NotFound"
 
@@ -591,6 +667,39 @@ paths:
         "404":
           $ref: "#/components/responses/NotFound"
 
+  /admin/recommendations/{recommendation_id}/preview:
+    post:
+      tags: [Admin]
+      summary: Preview 30-min digital twin counterfactual impact (no action vs with move)
+      description: |
+        Forks the live simulator state and runs two 30-minute branches (no action vs with recommendation
+        Reassign actions) using the same RNG seed, cached per recommendation_id with a 20s hard timeout.
+        Falls back to the LightGBM forecast hook with/without a capacity bump if the twin times out or is offline.
+      x-roles: [admin]
+      parameters:
+        - $ref: "#/components/parameters/RecommendationId"
+        - name: allow_fallback
+          in: query
+          schema:
+            type: boolean
+            default: true
+        - name: force_refresh
+          in: query
+          schema:
+            type: boolean
+            default: false
+      responses:
+        "200":
+          description: Counterfactual 30-min preview time series and summary deltas
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/PreviewImpactResponse"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "504":
+          description: Twin simulation timed out (>20s) when allow_fallback=false
+
   /admin/dispatches/manual:
     post:
       tags: [Admin]
@@ -711,6 +820,68 @@ paths:
                 $ref: "#/components/schemas/Anomaly"
         "404":
           $ref: "#/components/responses/NotFound"
+
+  /admin/forecasts:
+    get:
+      tags: [Admin]
+      summary: Get real-time multi-horizon (+5/+10/+15/+30 min) CPI forecast series and LightGBM pred_contrib drivers for a stop or zone
+      x-roles: [admin]
+      parameters:
+        - name: stop_id
+          in: query
+          schema:
+            type: string
+        - name: zone_id
+          in: query
+          schema:
+            type: string
+        - name: stop_ids
+          in: query
+          schema:
+            type: string
+          description: Optional comma-separated list of stop IDs for custom zone aggregation.
+        - name: window_minutes
+          in: query
+          schema:
+            type: integer
+            minimum: 5
+            maximum: 180
+            default: 30
+      responses:
+        "200":
+          description: Forecast series and feature attribution drivers
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ForecastResponse"
+        "404":
+          $ref: "#/components/responses/NotFound"
+
+  /admin/flows:
+    get:
+      tags: [Admin]
+      summary: Get zone-to-zone passenger flow (Sankey nodes & links) over the last N sim-minutes
+      description: |
+        Aggregates observed queue requests and ticket boardings (`origin_stop -> destination_stop`)
+        over the trailing `window_min` sim-minutes grouped by hotspot/area zone.
+        Keeps the top 12 `(origin_zone, destination_zone)` links by count and rolls remaining links into `Other`.
+        Reads ONLY operational queue/ticket data (never `anomaly_ground_truth`).
+      x-roles: [admin]
+      parameters:
+        - name: window_min
+          in: query
+          schema:
+            type: integer
+            minimum: 5
+            maximum: 240
+            default: 30
+      responses:
+        "200":
+          description: Aggregated zone-to-zone passenger flows
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/AdminFlowsResponse"
 
   /admin/demo/status:
     get:
@@ -1039,7 +1210,7 @@ components:
 
     Role:
       type: string
-      enum: [user, driver, admin, simulator]
+      enum: [user, passenger, driver, admin, simulator]
 
     PriorityClass:
       type: string
@@ -1789,6 +1960,70 @@ components:
         active_buses:
           type: integer
 
+    ForecastHorizonPoint:
+      type: object
+      required: [horizon_min, predicted_cpi, baseline_cpi, with_dispatch_cpi]
+      properties:
+        horizon_min:
+          type: integer
+          enum: [5, 10, 15, 30]
+        predicted_cpi:
+          type: number
+          format: double
+        baseline_cpi:
+          type: number
+          format: double
+        with_dispatch_cpi:
+          type: number
+          format: double
+
+    ForecastHistoryPoint:
+      type: object
+      required: [ts, offset_min, cpi]
+      properties:
+        ts:
+          type: string
+          format: date-time
+        offset_min:
+          type: integer
+        cpi:
+          type: number
+          format: double
+
+    ForecastResponse:
+      type: object
+      required: [target_type, target_id, target_label, model_name, using_fallback, generated_at, current_cpi, horizons, history, top_drivers]
+      properties:
+        target_type:
+          type: string
+          enum: [stop, zone]
+        target_id:
+          type: string
+        target_label:
+          type: string
+        model_name:
+          type: string
+        using_fallback:
+          type: boolean
+        generated_at:
+          type: string
+          format: date-time
+        current_cpi:
+          type: number
+          format: double
+        horizons:
+          type: array
+          items:
+            $ref: "#/components/schemas/ForecastHorizonPoint"
+        history:
+          type: array
+          items:
+            $ref: "#/components/schemas/ForecastHistoryPoint"
+        top_drivers:
+          type: array
+          items:
+            type: string
+
     Anomaly:
       type: object
       required: [anomaly_id, type, severity, detected_at, details]
@@ -1865,6 +2100,142 @@ components:
           type: boolean
         connected:
           type: boolean
+
+    PreviewImpactPoint:
+      type: object
+      required:
+        - offset_min
+        - no_action_cpi
+        - with_move_cpi
+        - no_action_wait_sec
+        - with_move_wait_sec
+        - no_action_waiting
+        - with_move_waiting
+        - no_action_unserved
+        - with_move_unserved
+      properties:
+        offset_min:
+          type: integer
+        no_action_cpi:
+          type: number
+          format: double
+        with_move_cpi:
+          type: number
+          format: double
+        no_action_wait_sec:
+          type: number
+          format: double
+        with_move_wait_sec:
+          type: number
+          format: double
+        no_action_waiting:
+          type: integer
+        with_move_waiting:
+          type: integer
+        no_action_unserved:
+          type: integer
+        with_move_unserved:
+          type: integer
+
+    PreviewImpactResponse:
+      type: object
+      required:
+        - recommendation_id
+        - estimate_mode
+        - estimate_label
+        - cached
+        - horizon_min
+        - sample_interval_min
+        - focus_zone_label
+        - focus_stop_count
+        - series
+        - summary
+        - conservation
+      properties:
+        recommendation_id:
+          type: string
+          format: uuid
+        estimate_mode:
+          type: string
+          enum: [simulation, forecast_fallback]
+        estimate_label:
+          type: string
+        cached:
+          type: boolean
+        horizon_min:
+          type: integer
+        sample_interval_min:
+          type: integer
+        focus_zone_label:
+          type: string
+        focus_stop_count:
+          type: integer
+        series:
+          type: array
+          items:
+            $ref: "#/components/schemas/PreviewImpactPoint"
+        summary:
+          type: object
+          additionalProperties: true
+        conservation:
+          type: object
+          additionalProperties: true
+        warning:
+          type: [string, "null"]
+
+    FlowNode:
+      type: object
+      required: [id, name, cpi, severity, origin_count, destination_count]
+      properties:
+        id:
+          type: string
+        name:
+          type: string
+        cpi:
+          type: number
+          format: float
+        severity:
+          type: string
+          enum: [calm, rising, crowded, overcrowded]
+        origin_count:
+          type: integer
+          minimum: 0
+        destination_count:
+          type: integer
+          minimum: 0
+
+    FlowLink:
+      type: object
+      required: [origin_zone, destination_zone, count]
+      properties:
+        origin_zone:
+          type: string
+        destination_zone:
+          type: string
+        count:
+          type: integer
+          minimum: 1
+
+    AdminFlowsResponse:
+      type: object
+      required: [window_min, generated_at, total_passengers, nodes, links]
+      properties:
+        window_min:
+          type: integer
+        generated_at:
+          type: string
+          format: date-time
+        total_passengers:
+          type: integer
+          minimum: 0
+        nodes:
+          type: array
+          items:
+            $ref: "#/components/schemas/FlowNode"
+        links:
+          type: array
+          items:
+            $ref: "#/components/schemas/FlowLink"
 
     BusRegisterInput:
       type: object

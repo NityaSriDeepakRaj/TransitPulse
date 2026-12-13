@@ -8,6 +8,14 @@ from typing import Any
 import httpx
 
 
+class SimulatorPreviewTimeoutError(TimeoutError):
+    """Raised when the simulator preview endpoint exceeds its timeout."""
+
+
+class SimulatorPreviewUnavailableError(RuntimeError):
+    """Raised when the live simulator cannot provide a fork preview."""
+
+
 class SimulatorClient(ABC):
     """Abstract client so tests can swap in NullSimulatorClient."""
 
@@ -34,6 +42,16 @@ class SimulatorClient(ABC):
 
     @abstractmethod
     async def cancel_queue_request(self, request_id: str) -> None: ...
+
+    @abstractmethod
+    async def preview_recommendation(
+        self,
+        recommendation_id: str,
+        to_route_id: str,
+        actions: list[dict[str, Any]],
+        focus_stop_ids: list[str],
+        timeout_sec: float = 20.0,
+    ) -> dict[str, Any]: ...
 
 
 class NullSimulatorClient(SimulatorClient):
@@ -92,6 +110,16 @@ class NullSimulatorClient(SimulatorClient):
     async def cancel_queue_request(self, request_id: str) -> None:
         self.cancelled_requests.append(request_id)
 
+    async def preview_recommendation(
+        self,
+        recommendation_id: str,
+        to_route_id: str,
+        actions: list[dict[str, Any]],
+        focus_stop_ids: list[str],
+        timeout_sec: float = 20.0,
+    ) -> dict[str, Any]:
+        raise SimulatorPreviewUnavailableError("NullSimulatorClient has no live simulator fork.")
+
 
 class HttpSimulatorClient(SimulatorClient):
     """Async HTTP client calling the standalone simulator service on port 8100."""
@@ -102,7 +130,7 @@ class HttpSimulatorClient(SimulatorClient):
 
     async def _request(self, method: str, path: str, json_body: dict[str, Any] | None = None) -> dict[str, Any]:
         try:
-            async with httpx.AsyncClient(timeout=self.timeout) as client:
+            async with httpx.AsyncClient(timeout=self.timeout, trust_env=False) as client:
                 resp = await client.request(method, f"{self.base_url}{path}", json=json_body)
                 resp.raise_for_status()
                 return resp.json()
@@ -147,3 +175,41 @@ class HttpSimulatorClient(SimulatorClient):
 
     async def cancel_queue_request(self, request_id: str) -> None:
         await self._request("DELETE", f"/control/queue-requests/{request_id}")
+
+    async def preview_recommendation(
+        self,
+        recommendation_id: str,
+        to_route_id: str,
+        actions: list[dict[str, Any]],
+        focus_stop_ids: list[str],
+        timeout_sec: float = 20.0,
+    ) -> dict[str, Any]:
+        req_timeout = max(1.0, float(timeout_sec) + 1.5)
+        try:
+            async with httpx.AsyncClient(timeout=req_timeout, trust_env=False) as client:
+                resp = await client.post(
+                    f"{self.base_url}/control/preview",
+                    json={
+                        "recommendation_id": recommendation_id,
+                        "to_route_id": to_route_id,
+                        "actions": actions,
+                        "focus_stop_ids": focus_stop_ids,
+                        "timeout_sec": float(timeout_sec),
+                    },
+                )
+                if resp.status_code == 504:
+                    detail = resp.json().get("detail", "Simulator preview timed out")
+                    raise SimulatorPreviewTimeoutError(detail)
+                if resp.status_code == 409:
+                    detail = resp.json().get("detail", "Live simulator not running")
+                    raise SimulatorPreviewUnavailableError(detail)
+                resp.raise_for_status()
+                return resp.json()
+        except (SimulatorPreviewTimeoutError, SimulatorPreviewUnavailableError):
+            raise
+        except httpx.TimeoutException as exc:
+            raise SimulatorPreviewTimeoutError(
+                f"Simulator preview HTTP request timed out after {timeout_sec:.1f}s"
+            ) from exc
+        except Exception as exc:
+            raise SimulatorPreviewUnavailableError(f"Simulator preview unavailable: {exc}") from exc

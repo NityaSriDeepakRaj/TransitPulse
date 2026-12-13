@@ -10,26 +10,27 @@ fleet:
 reassignment:
   decision_interval_sec: 300        # policy.decide(state, t) cadence (5 minutes)
   bus_cooldown_sec: 1800            # minimum seconds before a reassigned bus can move again
-  max_moves_per_interval: 3         # maximum bus reassignments permitted per decision step
+  max_moves_per_interval: 4         # maximum bus reassignments permitted per decision step
   deadhead_speed_kmh: 20.0          # deadhead repositioning speed across Bengaluru streets
   min_deadhead_sec: 60              # minimum staging/deadhead latency per move
 
 sla:
   horizon_sec: 900                  # 15-minute lookahead & SLA wait horizon (tau_ref, H)
   min_available_seats_floor: 5      # capacity floor when no bus arrives within horizon_sec
+  density_ref_count: 250            # stop queue reference count saturating CPI density term
   growth_window_sec: 300            # 5-minute lookback window for stop queue growth rate
-  growth_ref_rate_per_min: 2.0      # +2.0 waiting pax/min (+10 pax in 5 min) saturates growth term
-  unserved_ref_count: 25            # 25 bypassed/unserved riders at a stop saturates unserved term
+  growth_ref_rate_per_min: 6.0      # +6.0 waiting pax/min (+30 pax in 5 min) saturates growth term
+  unserved_ref_count: 250           # 250 bypassed/unserved riders at a stop saturates unserved term
 
 cpi:
   # Weights across the 5 Objective-7 terms (must sum to 1.00)
   weights:
-    density: 0.25                   # waiting queue size vs standard bus capacity (50)
-    wait_time: 0.25                 # wait_p95 urgency vs SLA horizon
-    capacity_shortage: 0.20         # fraction of waiting queue exceeding upcoming seat supply
-    growth_rate: 0.15               # positive queue arrival/accumulation surge over growth_window_sec
-    unserved: 0.15                  # bypassed passengers unable to board full buses
-  wait_saturation_multiplier: 2.0   # wait_p95 saturates at 2.0 * horizon_sec (1800 s)
+    density: 0.25                   # waiting queue size vs density_ref_count (250)
+    wait_time: 0.15                 # wait_p95 urgency vs SLA horizon
+    capacity_shortage: 0.15         # fraction of waiting queue exceeding upcoming seat supply
+    growth_rate: 0.20               # positive queue arrival/accumulation surge over growth_window_sec
+    unserved: 0.25                  # bypassed passengers unable to board full buses
+  wait_saturation_multiplier: 4.0   # wait_p95 saturates at 4.0 * horizon_sec (3600 s)
   severity_bands:
     low_max: 30.0                   # [0, 30)   -> low
     moderate_max: 60.0              # [30, 60)  -> moderate

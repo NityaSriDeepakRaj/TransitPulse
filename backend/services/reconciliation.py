@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import uuid
 from collections import defaultdict
 from datetime import datetime
@@ -260,7 +261,7 @@ async def run_reconciliation_cycle(
 ) -> list[AnomalyRecord]:
     flags = reconcile_tickets_and_sensors(state, now_dt=now_dt)
     if flags:
-        db.insert_anomalies(flags)
+        await asyncio.to_thread(db.insert_anomalies, flags)
         for a in flags:
             ts_iso = format_iso_dt(a.detected_at)
             channels = {"network:all"}
